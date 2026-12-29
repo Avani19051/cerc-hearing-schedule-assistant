@@ -1,0 +1,87 @@
+"""One call that runs the whole read -> check -> explain workflow.
+
+Step                          Who
+1 fetch + validate CCMAS      rule
+2 read last order notes       AI (LLM) or rule baseline
+3 listing vs order check      rule
+4 connected matters           AI (embeddings) or TF-IDF
+5 day briefs                  AI (LLM) or template
+6 ask the schedule            AI agent with fixed tools, or offline patterns
+7 RAG: ask the order sheets   AI (retrieval + LLM with checked quotes), or extractive
+8 every flag -> a person      person (each order flag carries its order paragraph)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Dict, List, Optional
+
+from .ccmas import CCMASClient, issues_to_flags, parse_hearings
+from .checks import CheckSettings, run_all
+from .llm import extract_all, get_brief_writer, get_extractor
+from .models import DayBrief, Flag, Hearing, NoteExtraction, Petition
+from .orders import make_order_sheets
+from .qa import ScheduleData, get_qa
+from .rag import OrderIndex, attach_evidence, build_chunks, get_rag
+from .sample_data import AS_OF, sample_month
+from .search import RelatedFinder
+
+
+@dataclass
+class Result:
+    hearings: List[Hearing]
+    petitions: Dict[str, Petition]
+    notes: Dict[str, NoteExtraction]
+    flags: List[Flag]
+    groups: list
+    briefs: Dict[date, DayBrief] = field(default_factory=dict)
+    qa: object = None
+    rag: object = None
+    index: object = None
+    used: Dict[str, str] = field(default_factory=dict)   # which engine ran each AI step
+
+
+def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = None,
+        holidays=None, as_of: Optional[date] = None, prefer_llm: bool = True, use_embeddings: bool = True,
+        ccmas_url: Optional[str] = None, hearing_type: str = "Tentative", month: int = 1, year: int = 2027,
+        briefs: bool = True, order_sheets=None) -> Result:
+    if payload is None and ccmas_url:
+        payload = CCMASClient(ccmas_url).fetch(hearing_type, month, year)
+    if payload is None or petitions is None:
+        s_payload, s_petitions, s_holidays = sample_month()
+        payload = payload or s_payload
+        petitions = petitions or s_petitions
+        holidays = holidays or s_holidays
+        as_of = as_of or AS_OF
+    as_of = as_of or date.today()
+
+    hearings, issues, _ = parse_hearings(payload)                          # 1 rule
+    by_num = {p.petition_number: p for p in petitions}
+
+    extractor = get_extractor(prefer_llm)                                   # 2 AI
+    notes = extract_all(extractor, petitions, as_of)
+
+    finder = RelatedFinder(petitions, use_embeddings=use_embeddings)        # 4 AI
+    groups = finder.groups()
+
+    flags = run_all(hearings, by_num, notes, groups, issues_to_flags(issues), as_of,
+                    CheckSettings(holidays=set(holidays or [])),
+                    notes_by=extractor.kind, search_by="ai" if finder.backend != "tfidf" else "rule")  # 3 rule
+
+    sheets = order_sheets if order_sheets is not None else make_order_sheets()   # 7 RAG index
+    index = OrderIndex(build_chunks(sheets), use_embeddings=use_embeddings)
+    attach_evidence(flags, index)
+
+    res = Result(hearings=hearings, petitions=by_num, notes=notes, flags=flags, groups=groups,
+                 used={"notes": extractor.name, "connected_matters": finder.backend, "order_index": index.backend},
+                 index=index)
+    if briefs:                                                               # 5 AI
+        writer = get_brief_writer(prefer_llm)
+        res.used["briefs"] = writer.name
+        for d in sorted({h.hearing_date for h in hearings}):
+            res.briefs[d] = writer.write(d, hearings, by_num, flags)
+    res.rag = get_rag(index, prefer_llm)
+    res.used["rag"] = res.rag.name
+    res.qa = get_qa(ScheduleData(hearings, by_num, flags, finder, index), prefer_llm, today=as_of)   # 6 AI
+    res.used["qa"] = res.qa.name
+    return res

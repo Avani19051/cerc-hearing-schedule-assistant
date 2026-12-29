@@ -1,0 +1,150 @@
+"""Hearing Schedule v3 (with RAG) - Streamlit app for CERC registry staff.
+
+Dates are shown exactly as CCMAS has them. The app never changes a date:
+it checks the schedule, explains it, and lists what a person should look at.
+
+Run:  streamlit run app.py
+Env:  CCMAS_URL      e.g. http://<ccmas-host>:8080/ccmas/rest/tentativeHearingSearch  (unset = sample data)
+      OPENAI_API_KEY optional; without it the rule-based fallbacks run
+      DATABASE_URL   optional; default sqlite:///hearings.db
+"""
+from datetime import date
+
+import pandas as pd
+import streamlit as st
+
+from hearing_scheduler import db
+from hearing_scheduler.evals import eval_cross_check, eval_note_reading, eval_qa, eval_rag
+from hearing_scheduler.llm import RegexExtractor, get_extractor
+from hearing_scheduler.pipeline import run
+
+st.set_page_config(page_title="Hearing Schedule v3", layout="wide")
+st.title("Hearing Schedule")
+st.caption("Dates are read from CCMAS and never changed here. Flags tell staff what to check.")
+
+import os
+c1, c2, c3, c4 = st.columns(4)
+hearing_type = c1.selectbox("Hearing type", ["Tentative", "Advance"])
+month = c2.selectbox("Month", list(range(1, 13)), index=0)
+year = c3.selectbox("Year", list(range(2025, 2029)), index=2)
+use_llm = c4.toggle("Use AI (needs OPENAI_API_KEY)", value=bool(os.environ.get("OPENAI_API_KEY")))
+
+
+@st.cache_resource(show_spinner="Reading the schedule…")
+def load(hearing_type, month, year, use_llm):
+    url = os.environ.get("CCMAS_URL")
+    return run(ccmas_url=url, hearing_type=hearing_type, month=month, year=year, prefer_llm=use_llm)
+
+
+res = load(hearing_type, month, year, use_llm)
+if not os.environ.get("CCMAS_URL"):
+    st.info("Showing synthetic sample data (CCMAS_URL not set). Nothing here is real CERC data.")
+
+checks = [f for f in res.flags if f.severity == "check"]
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Matters listed", len({(h.hearing_date, h.petition_number) for h in res.hearings}))
+m2.metric("Days with hearings", len({h.hearing_date for h in res.hearings}))
+m3.metric("Need a person", len(checks))
+m4.metric("For information", len(res.flags) - len(checks))
+st.caption("Engines: " + ", ".join(f"{k} = {v}" for k, v in res.used.items()))
+
+tab_cal, tab_flags, tab_brief, tab_ask, tab_rag, tab_eval = st.tabs(
+    ["Calendar", f"For staff to check ({len(checks)})", "Day brief", "Ask the schedule", "Ask the order sheets",
+     "Evals"])
+
+with tab_cal:
+    try:
+        from streamlit_calendar import calendar
+        flagged_days = {f.hearing_date for f in checks if f.hearing_date}
+        events = []
+        for d in sorted({h.hearing_date for h in res.hearings}):
+            todays = sorted({h.petition_number for h in res.hearings if h.hearing_date == d})
+            events.append({"title": f"{len(todays)} listed" + (" ⚠" if d in flagged_days else ""),
+                           "start": d.isoformat(), "allDay": True,
+                           "color": "#A32D2D" if d in flagged_days else "#0F6E56"})
+        calendar(events=events, options={"initialView": "dayGridMonth", "initialDate": f"{year}-{month:02d}-01",
+                                         "editable": False, "headerToolbar": {"right": ""}}, key="cal")
+    except ImportError:
+        st.warning("pip install streamlit-calendar for the calendar view")
+    st.dataframe(pd.DataFrame([{"date": h.hearing_date, "petition": h.petition_number, "type": h.petition_type,
+                                "subject": res.petitions.get(h.petition_number).subject
+                                if h.petition_number in res.petitions else ""} for h in res.hearings]),
+                 width="stretch", hide_index=True)
+
+with tab_flags:
+    st.write("Each item says what was found and **what a person should do**. Mark it once it is checked.")
+    eng = db.get_engine()
+    if st.button("Save this run's flags to the review list"):
+        db.save_month(eng, res.petitions.values(), res.hearings)
+        db.save_flags(eng, res.flags)
+        st.success("Saved.")
+    stored = db.open_flags(eng)
+    if stored:
+        for f in stored:
+            with st.expander(f"[{f['severity']}] {f['petition_number'] or ''} {f['hearing_date'] or ''} - {f['kind']}"):
+                st.write(f["detail"])
+                st.markdown(f"**What to do:** {f['human_action']}")
+                if f.get("evidence"):
+                    st.markdown(f"**Order says:** {f['evidence']}")
+                st.caption(f"Raised by: {f['found_by']}")
+                who = st.text_input("Checked by", key=f"who{f['id']}")
+                note = st.text_input("Comment", key=f"note{f['id']}")
+                a, b = st.columns(2)
+                if a.button("Done", key=f"done{f['id']}") and who:
+                    db.mark_flag(eng, f["id"], "done", who, note); st.rerun()
+                if b.button("Not an issue", key=f"na{f['id']}") and who:
+                    db.mark_flag(eng, f["id"], "not_an_issue", who, note); st.rerun()
+    else:
+        st.dataframe(pd.DataFrame([{"severity": f.severity, "date": f.hearing_date, "petition": f.petition_number,
+                                    "found": f.detail, "what a person should do": f.human_action,
+                                    "order says": f.evidence or "", "raised by": f.found_by} for f in res.flags]),
+                     width="stretch", hide_index=True)
+
+with tab_brief:
+    days = sorted(res.briefs)
+    if days:
+        d = st.selectbox("Day", days, format_func=lambda x: x.strftime("%a %d %b %Y"))
+        b = res.briefs[d]
+        st.subheader(f"{b.hearing_date:%A %d %B}: {b.total} matter(s)")
+        st.write(b.summary)
+        for w in b.watch_items:
+            st.markdown(f"- {w}")
+
+with tab_ask:
+    st.write("Ask about the schedule in plain English. Answers come only from the schedule data.")
+    q = st.text_input("Question", placeholder="When is 106/TT/2026 listed?")
+    if q:
+        a = res.qa.ask(q)
+        st.write(a.answer)
+        st.caption(f"Tools used: {', '.join(a.tools_used) or '-'} · "
+                   + ("checked against the data" if a.grounded else "NOT fully supported by the data - check CCMAS"))
+
+with tab_rag:
+    st.write("Ask what an order said. Answers quote the order paragraph, and every quote is checked against it.")
+    rq = st.text_input("Question about the orders", placeholder="What did the last order in 106/TT/2026 direct?")
+    if rq:
+        a = res.rag.ask(rq)
+        st.write(a.answer)
+        for c, src in zip(a.citations, a.sources):
+            st.markdown(f"> {c.quote}  \n— *{src}*")
+        st.caption(("Quotes checked against the order sheets" if a.verified else
+                    "NOT fully supported by the order sheets - check the file") + f" · engine: {a.engine}")
+        with st.expander("Paragraphs retrieved"):
+            for c, s in res.index.search(rq):
+                st.markdown(f"`{s:.2f}` **{c.cite()}**: {c.text}")
+
+with tab_eval:
+    st.write("How well each AI step works, compared with plain rules.")
+    rows = [eval_note_reading(RegexExtractor())]
+    if use_llm:
+        rows.append(eval_note_reading(get_extractor(True)))
+    st.dataframe(pd.DataFrame([{k: v for k, v in r.items() if k not in ("misses", "by_field")} for r in rows]),
+                 hide_index=True)
+    st.json(eval_cross_check(res))
+    qa = eval_qa(res.qa)
+    st.write(f"Ask the schedule ({qa['engine']}): {qa['passed']} passed, {qa['ungrounded_answers']} ungrounded")
+    st.dataframe(pd.DataFrame(qa["rows"]), hide_index=True)
+    rg = eval_rag(res.rag, res.index)
+    st.write(f"Ask the order sheets ({rg['engine']}, {rg['index']}): retrieval {rg['retrieval_hit@3']}, "
+             f"answers {rg['answers_right']}, quotes checked {rg['answers_with_checked_quotes']}")
+    st.dataframe(pd.DataFrame(rg["rows"]), hide_index=True)
