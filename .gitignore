@@ -4,3 +4,6 @@ __pycache__/
 *.db
 .env
 .venv/
+# Streamlit agent skills (environment-specific symlinks created by `streamlit skills`)
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit
