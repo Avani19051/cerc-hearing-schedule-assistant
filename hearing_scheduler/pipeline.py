@@ -63,6 +63,8 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
     hearings, issues, _ = parse_hearings(payload)                          # 1 rule
     by_num = {p.petition_number: p for p in petitions}
 
+    from . import llm as _llm
+    _llm.LAST_LLM_ERROR.clear()
     extractor = get_extractor(prefer_llm)                                   # 2 AI
     notes = extract_all(extractor, petitions, as_of)
     llm_failed = any(n.evidence.startswith("LLM failed") for n in notes.values())
@@ -87,9 +89,12 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
             try:
                 res.briefs[d] = writer.write(d, hearings, by_num, flags)
             except Exception as e:          # API down, no credits, bad key: never take the app down
+                _llm.note_llm_error(e)
                 res.briefs[d] = fallback.write(d, hearings, by_num, flags)
                 res.used["briefs"] = f"template (LLM failed: {type(e).__name__})"
                 writer = fallback               # stop calling the LLM for the remaining days
+    if _llm.LAST_LLM_ERROR.get("reason"):
+        res.used["ai_error"] = _llm.LAST_LLM_ERROR["reason"]
     res.rag = get_rag(index, prefer_llm)
     res.used["rag"] = res.rag.name
     res.qa = get_qa(ScheduleData(hearings, by_num, flags, finder, index), prefer_llm, today=as_of)   # 6 AI

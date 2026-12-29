@@ -51,10 +51,36 @@ def is_api_error(e: Exception) -> bool:
                          "APIStatusError"})
 
 
+_SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z_.-]{10,}|Bearer\s+\S+)")
+LAST_LLM_ERROR: dict = {}
+
+
+def error_reason(e: Exception) -> str:
+    """Short, safe description of an API failure for the screen: type + the provider's own message,
+    with anything that looks like a key removed."""
+    msg = getattr(e, "message", None) or str(e)
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error", body)
+        if isinstance(inner, dict) and inner.get("message"):
+            msg = inner["message"]
+    elif isinstance(body, list) and body and isinstance(body[0], dict):
+        inner = body[0].get("error", body[0])
+        if isinstance(inner, dict) and inner.get("message"):
+            msg = inner["message"]
+    msg = _SECRET.sub("[key hidden]", " ".join(str(msg).split()))
+    return f"{type(e).__name__}: {msg[:220]}" if msg else type(e).__name__
+
+
+def note_llm_error(e: Exception) -> None:
+    LAST_LLM_ERROR.setdefault("reason", error_reason(e))
+
+
 def make_client():
-    """One retry and a 20 s timeout: if the API is down or out of credits, fail fast and fall back."""
+    """Two retries with backoff (the SDK retries busy/overloaded 429/5xx replies) and a 30 s timeout:
+    a short hiccup is ridden out, a real outage still falls back quickly."""
     from openai import OpenAI
-    return OpenAI(max_retries=1, timeout=20)
+    return OpenAI(max_retries=2, timeout=30)
 
 
 def _parse_client(client):
@@ -168,6 +194,8 @@ def extract_all(extractor, petitions: Sequence[Petition], as_of: Optional[date] 
                 raise dead
             out[p.petition_number] = extractor.extract(p.notes, as_of)
         except Exception as e:
+            if dead is None:
+                note_llm_error(e)
             dead = dead or e
             ex = fallback.extract(p.notes, as_of)   # the baseline's own "needs a person" judgement stands
             ex.evidence = f"LLM failed ({type(e).__name__}); baseline used: {ex.evidence}"

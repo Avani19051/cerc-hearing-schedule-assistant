@@ -31,7 +31,7 @@ def parse_client(parsed, seen=None, beta=False):
 def test_make_client_builds_openai_with_fast_fail(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     c = make_client()
-    assert c.max_retries == 1 and c.timeout == 20
+    assert c.max_retries == 2 and c.timeout == 30          # rides out a busy server, still fails fast on an outage
 
 
 def test_make_client_without_key_raises(monkeypatch):
@@ -330,3 +330,15 @@ def test_openai_brief_default_client(monkeypatch):
 def test_openai_brief_errors_propagate():
     with pytest.raises(RuntimeError):
         OpenAIBriefWriter(client=parse_client(RuntimeError("x"))).write(D1, HS, PS, FS)
+
+
+def test_error_reason_shows_provider_message_and_hides_keys():
+    from hearing_scheduler.llm import error_reason
+
+    class NotFoundError(Exception):
+        body = {"error": {"message": "model gemini-x not found; key AQ.Ab8RN6abcdefghijkl and sk-abcdefghijkl"}}
+
+    r = error_reason(NotFoundError("raw"))
+    assert r.startswith("NotFoundError: model gemini-x not found")
+    assert "AQ.Ab8" not in r and "sk-abc" not in r and r.count("[key hidden]") == 2
+    assert error_reason(RuntimeError("AIzaSyD0123456789abcdef leaked")) == "RuntimeError: [key hidden] leaked"

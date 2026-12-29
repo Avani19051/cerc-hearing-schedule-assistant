@@ -52,10 +52,12 @@ m1.metric("Matters listed", len({(h.hearing_date, h.petition_number) for h in re
 m2.metric("Days with hearings", len({h.hearing_date for h in res.hearings}))
 m3.metric("Need a person", open_checks, help="Open flags; closes as staff mark them done")
 m4.metric("For information", open_info)
-st.caption("Engines: " + ", ".join(f"{k} = {v}" for k, v in res.used.items()))
+st.caption("Engines: " + ", ".join(f"{k} = {v}" for k, v in res.used.items() if k != "ai_error"))
 if any("LLM failed" in v for v in res.used.values()):
     st.warning("The AI service did not answer (for example: no API credits, wrong key or no internet), so the "
-               "rule-based versions were used for those steps. Everything still works; turn AI off to hide this.")
+               "rule-based versions were used for those steps. Everything still works; turn AI off to hide this."
+               + (f"\n\n**What the AI service said:** {res.used['ai_error']}  \n"
+                  f"Model: `{os.environ.get('OPENAI_MODEL', 'default')}`" if res.used.get("ai_error") else ""))
 
 tab_cal, tab_flags, tab_brief, tab_ask, tab_rag, tab_eval = st.tabs(
     ["Calendar", f"For staff to check ({open_checks})", "Day brief", "Ask the schedule", "Ask the order sheets",
