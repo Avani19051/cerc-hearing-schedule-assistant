@@ -64,15 +64,46 @@ tab_cal, tab_flags, tab_brief, tab_ask, tab_rag, tab_eval = st.tabs(
 with tab_cal:
     try:
         from streamlit_calendar import calendar
-        flagged_days = {f.hearing_date for f in checks if f.hearing_date}
+        # same format as the internship version: one bar per day, "Total: 2 | MP(2): 102/MP/2026, 103/MP/2026"
+        # plus: red when a person must check something that day, and click a day to see its matters
+        def flags_for(num, d):
+            return [f for f in checks if f.petition_number == num and f.hearing_date in (d, None)]
+        by_day = {}
+        for h in res.hearings:
+            by_day.setdefault(h.hearing_date, {}).setdefault(h.petition_number, h.petition_type)
         events = []
-        for d in sorted({h.hearing_date for h in res.hearings}):
-            todays = sorted({h.petition_number for h in res.hearings if h.hearing_date == d})
-            events.append({"title": f"{len(todays)} listed" + (" ⚠" if d in flagged_days else ""),
-                           "start": d.isoformat(), "allDay": True,
-                           "color": "#A32D2D" if d in flagged_days else "#0F6E56"})
-        calendar(events=events, options={"initialView": "dayGridMonth", "initialDate": f"{year}-{month:02d}-01",
-                                         "editable": False, "headerToolbar": {"right": ""}}, key="cal")
+        for d in sorted(by_day):
+            nums = by_day[d]
+            by_type = {}
+            for n, t in sorted(nums.items()):
+                by_type.setdefault(t, []).append(n)
+            title = f"Total: {len(nums)} | " + " | ".join(f"{t}({len(v)}): {', '.join(v)}"
+                                                         for t, v in sorted(by_type.items()))
+            matters = []
+            for n, t in sorted(nums.items()):
+                p = res.petitions.get(n)
+                matters.append({"petition": n, "type": t, "subject": p.subject if p and p.subject else "(no record)",
+                                "flags": [{"detail": f.detail, "todo": f.human_action} for f in flags_for(n, d)]})
+            flagged = any(m["flags"] for m in matters)
+            events.append({"title": ("⚠ " if flagged else "") + title, "start": d.isoformat(), "allDay": True,
+                           "color": "#A32D2D" if flagged else "#185FA5",
+                           "extendedProps": {"date": d.isoformat(), "matters": matters}})
+        st.caption("Each bar: total matters that day, by petition type. Red ⚠ = a person must check something "
+                   "before the hearing. Click a day's bar for details. Dates come from CCMAS and are never changed here.")
+        picked = calendar(events=events, options={
+            "initialView": "dayGridMonth", "initialDate": f"{year}-{month:02d}-01", "editable": False,
+            "eventDisplay": "block",
+            "headerToolbar": {"left": "", "center": "title", "right": "dayGridMonth,listMonth"},
+            "buttonText": {"dayGridMonth": "Month", "listMonth": "List"}},
+            custom_css=".fc-event-title{white-space:normal;font-size:0.72rem;line-height:1.15}", key="cal")
+        ev = (picked or {}).get("eventClick", {}).get("event") if isinstance(picked, dict) else None
+        if ev:
+            x = ev.get("extendedProps", {})
+            st.subheader(f"Listed on {x.get('date')} (from CCMAS)")
+            for m in x.get("matters", []):
+                st.markdown(f"**{m['petition']}** ({m['type']}): {m['subject']}")
+                for f in m["flags"]:
+                    st.error(f"{f['detail']}  \n**What to do:** {f['todo']}")
     except ImportError:
         st.warning("pip install streamlit-calendar for the calendar view")
     st.dataframe(pd.DataFrame([{"date": h.hearing_date, "petition": h.petition_number, "type": h.petition_type,
