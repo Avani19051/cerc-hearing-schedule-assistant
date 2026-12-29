@@ -168,14 +168,25 @@ class ScheduleAgent:
     def __init__(self, data: ScheduleData, client=None, model: Optional[str] = None, max_steps: int = 6,
                  today: Optional[date] = None):
         if client is None:
-            from openai import OpenAI
-            client = OpenAI()
+            from .llm import make_client
+            client = make_client()
         from .llm import DEFAULT_MODEL
         self.data, self.client, self.model = data, client, model or DEFAULT_MODEL
         self.max_steps, self.today = max_steps, today or date.today()
         self.trace: List[str] = []
 
     def ask(self, question: str) -> Answer:
+        try:
+            if getattr(self, "_dead", None):     # failed once already: go straight to the fallback
+                raise self._dead
+            return self._ask(question)
+        except Exception as e:              # API down, no credits, bad key: keep answering from the data
+            self._dead = e
+            a = OfflineQA(self.data, year=self.today.year).ask(question)
+            a.tools_used = a.tools_used + [f"(LLM failed: {type(e).__name__}; offline answer)"]
+            return a
+
+    def _ask(self, question: str) -> Answer:
         tools = self.data.tool_map()
         seen_n, seen_d, used = set(), set(), []
         msgs = [{"role": "system", "content": AGENT_PROMPT.format(today=f"{self.today:%Y-%m-%d}")},

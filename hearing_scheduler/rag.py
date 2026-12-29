@@ -206,8 +206,8 @@ class LLMRag:
 
     def __init__(self, index: OrderIndex, client=None, model: Optional[str] = None, min_score: float = 0.12):
         if client is None:
-            from openai import OpenAI
-            client = OpenAI()
+            from .llm import make_client
+            client = make_client()
         from .llm import DEFAULT_MODEL, _parse_client
         self.index, self.client, self.model = index, client, model or DEFAULT_MODEL
         self._parse, self.min_score = _parse_client, min_score
@@ -218,6 +218,17 @@ class LLMRag:
         if not hits or hits[0][1] < self.min_score or unknown_names(question, self.index):
             return RagAnswer(question=question, answer=NOT_FOUND, retrieved=ret, verified=True, engine=self.name)
         ctx = "\n".join(f"[{c.chunk_id}] ({c.cite()}) {c.text}" for c, _ in hits)
+        try:
+            if getattr(self, "_dead", None):     # failed once already: go straight to the fallback
+                raise self._dead
+            return self._llm_answer(question, ctx, hits, ret)
+        except Exception as e:              # API down, no credits, bad key: answer from the paragraph itself
+            self._dead = e
+            a = ExtractiveRag(self.index, self.min_score).ask(question, petition_number)
+            a.engine = f"extractive (LLM failed: {type(e).__name__})"
+            return a
+
+    def _llm_answer(self, question, ctx, hits, ret) -> "RagAnswer":
         res = self._parse(self.client)(
             model=self.model, temperature=0, response_format=LLMRagReply,
             messages=[{"role": "system", "content": RAG_PROMPT},

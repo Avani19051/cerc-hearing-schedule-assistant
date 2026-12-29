@@ -19,7 +19,8 @@ The internship version read the Commission's hearing list from its case system (
 | Find connected matters listed on different days | ❌ | ✅ semantic search (MiniLM embeddings) |
 | Plain-English questions about the schedule | ❌ | ✅ tool-using agent; dates it did not get from a tool are removed |
 | Ask what an order said (RAG) | ❌ | ✅ quotes the paragraph with petition, date, para; every quote verified; "Not found" instead of guessing |
-| Evals, tests, database, Docker | ❌ | ✅ 20 tests, SQLite/PostgreSQL, Dockerfile |
+| Evals, tests, database, Docker | ❌ | ✅ 21 tests, SQLite/PostgreSQL, Dockerfile |
+| AI service down or out of credits | — | every AI step falls back to its rule-based version; the app shows a warning instead of crashing |
 | Secrets | token pasted in the notebook | read from environment / Colab secrets |
 
 ## Workflow: what is a rule, what is AI, what is a person
@@ -52,7 +53,7 @@ The internship version read the Commission's hearing list from its case system (
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q tests          # 20 tests
+python -m pytest -q tests          # 21 tests
 streamlit run app.py               # web app on synthetic data
 ```
 
@@ -81,5 +82,5 @@ hearing_scheduler/
   pipeline.py             runs it all
   sample_data.py          synthetic CCMAS-shaped month with planted problems
 app.py                    Streamlit app for registry staff
-tests/                    20 tests (incl. fake-quote and invented-date cases)
+tests/                    21 tests (incl. fake-quote and invented-date cases)
 ```

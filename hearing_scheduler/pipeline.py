@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 
 from .ccmas import CCMASClient, issues_to_flags, parse_hearings
 from .checks import CheckSettings, run_all
-from .llm import extract_all, get_brief_writer, get_extractor
+from .llm import TemplateBriefWriter, extract_all, get_brief_writer, get_extractor
 from .models import DayBrief, Flag, Hearing, NoteExtraction, Petition
 from .orders import make_order_sheets
 from .qa import ScheduleData, get_qa
@@ -60,6 +60,7 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
 
     extractor = get_extractor(prefer_llm)                                   # 2 AI
     notes = extract_all(extractor, petitions, as_of)
+    llm_failed = any(n.evidence.startswith("LLM failed") for n in notes.values())
 
     finder = RelatedFinder(petitions, use_embeddings=use_embeddings)        # 4 AI
     groups = finder.groups()
@@ -73,13 +74,18 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
     attach_evidence(flags, index)
 
     res = Result(hearings=hearings, petitions=by_num, notes=notes, flags=flags, groups=groups,
-                 used={"notes": extractor.name, "connected_matters": finder.backend, "order_index": index.backend},
+                 used={"notes": extractor.name + (" (LLM failed; baseline used)" if llm_failed else ""), "connected_matters": finder.backend, "order_index": index.backend},
                  index=index)
     if briefs:                                                               # 5 AI
-        writer = get_brief_writer(prefer_llm)
+        writer, fallback = get_brief_writer(prefer_llm), TemplateBriefWriter()
         res.used["briefs"] = writer.name
         for d in sorted({h.hearing_date for h in hearings}):
-            res.briefs[d] = writer.write(d, hearings, by_num, flags)
+            try:
+                res.briefs[d] = writer.write(d, hearings, by_num, flags)
+            except Exception as e:          # API down, no credits, bad key: never take the app down
+                res.briefs[d] = fallback.write(d, hearings, by_num, flags)
+                res.used["briefs"] = f"template (LLM failed: {type(e).__name__})"
+                writer = fallback               # stop calling the LLM for the remaining days
     res.rag = get_rag(index, prefer_llm)
     res.used["rag"] = res.rag.name
     res.qa = get_qa(ScheduleData(hearings, by_num, flags, finder, index), prefer_llm, today=as_of)   # 6 AI

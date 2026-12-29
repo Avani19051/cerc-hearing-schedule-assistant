@@ -73,3 +73,20 @@ def test_agent_can_search_orders():
     r = run(prefer_llm=False, use_embeddings=False, briefs=False)
     out = r.qa.data.search_orders("what was directed", "104/MP/2026")
     assert out["results"] and out["results"][0]["source"].startswith("104/MP/2026")
+
+
+def test_app_survives_llm_failure(monkeypatch):
+    """No credits / bad key / API down: every AI step falls back instead of crashing."""
+    import hearing_scheduler.llm as llm, hearing_scheduler.rag as rag, hearing_scheduler.qa as qa
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    broken = NS(chat=NS(completions=NS(parse=lambda **kw: (_ for _ in ()).throw(RuntimeError("429")),
+                                       create=lambda **kw: (_ for _ in ()).throw(RuntimeError("429")))))
+    import hearing_scheduler.pipeline as pl
+    monkeypatch.setattr(pl, "get_extractor", lambda prefer_llm=True: llm.OpenAIExtractor(client=broken))
+    monkeypatch.setattr(pl, "get_brief_writer", lambda prefer_llm=True: llm.OpenAIBriefWriter(client=broken))
+    monkeypatch.setattr(pl, "get_rag", lambda index, prefer_llm=True: rag.LLMRag(index, client=broken))
+    monkeypatch.setattr(pl, "get_qa", lambda data, prefer_llm=True, today=None: qa.ScheduleAgent(data, client=broken, today=today))
+    r = pl.run(prefer_llm=True, use_embeddings=False)
+    assert "LLM failed" in r.used["notes"] and "LLM failed" in r.used["briefs"]
+    assert "20.01.2027" in r.rag.ask("What did the last order in 106/TT/2026 direct?").answer
+    assert "15 Jan" in r.qa.ask("When is 106/TT/2026 listed?").answer

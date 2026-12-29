@@ -36,6 +36,12 @@ what is listed (by type and theme), and what needs attention (use the flags give
 watch_items: one short line per flag that needs a person, starting with the petition number."""
 
 
+def make_client():
+    """One retry and a 20 s timeout: if the API is down or out of credits, fail fast and fall back."""
+    from openai import OpenAI
+    return OpenAI(max_retries=1, timeout=20)
+
+
 def _parse_client(client):
     completions = client.chat.completions
     return getattr(completions, "parse", None) or client.beta.chat.completions.parse
@@ -100,8 +106,7 @@ class OpenAIExtractor:
 
     def __init__(self, model: str = DEFAULT_MODEL, client=None):
         if client is None:
-            from openai import OpenAI
-            client = OpenAI()
+            client = make_client()
         self.client, self.model = client, model
 
     def extract(self, note: str, as_of: Optional[date] = None) -> NoteExtraction:
@@ -130,11 +135,14 @@ def extract_all(extractor, petitions: Sequence[Petition], as_of: Optional[date] 
     """Read every note. If the LLM fails on one note, that note uses the baseline and is marked
     for a person to read, so a failure never turns into a silent wrong answer."""
     fallback = fallback or RegexExtractor()
-    out = {}
+    out, dead = {}, None
     for p in petitions:
         try:
+            if dead:                     # the LLM already failed once this run: don't keep paying the wait
+                raise dead
             out[p.petition_number] = extractor.extract(p.notes, as_of)
         except Exception as e:
+            dead = dead or e
             ex = fallback.extract(p.notes, as_of)
             ex.needs_human = True
             ex.evidence = f"LLM failed ({type(e).__name__}); baseline used: {ex.evidence}"
@@ -173,8 +181,7 @@ class OpenAIBriefWriter:
 
     def __init__(self, model: str = DEFAULT_MODEL, client=None):
         if client is None:
-            from openai import OpenAI
-            client = OpenAI()
+            client = make_client()
         self.client, self.model = client, model
 
     def write(self, d, hearings, petitions, flags) -> DayBrief:

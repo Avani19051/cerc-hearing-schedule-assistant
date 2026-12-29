@@ -47,6 +47,9 @@ m2.metric("Days with hearings", len({h.hearing_date for h in res.hearings}))
 m3.metric("Need a person", len(checks))
 m4.metric("For information", len(res.flags) - len(checks))
 st.caption("Engines: " + ", ".join(f"{k} = {v}" for k, v in res.used.items()))
+if any("LLM failed" in v for v in res.used.values()):
+    st.warning("The AI service did not answer (for example: no API credits, wrong key or no internet), so the "
+               "rule-based versions were used for those steps. Everything still works; turn AI off to hide this.")
 
 tab_cal, tab_flags, tab_brief, tab_ask, tab_rag, tab_eval = st.tabs(
     ["Calendar", f"For staff to check ({len(checks)})", "Day brief", "Ask the schedule", "Ask the order sheets",
@@ -136,7 +139,7 @@ with tab_rag:
 with tab_eval:
     st.write("How well each AI step works, compared with plain rules.")
     rows = [eval_note_reading(RegexExtractor())]
-    if use_llm:
+    if use_llm and st.button("Run the LLM note-reading eval (18 API calls)"):
         rows.append(eval_note_reading(get_extractor(True)))
     st.dataframe(pd.DataFrame([{k: v for k, v in r.items() if k not in ("misses", "by_field")} for r in rows]),
                  hide_index=True)
