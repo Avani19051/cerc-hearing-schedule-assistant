@@ -28,7 +28,9 @@ import calendar as _cal
 FIRST_YEAR = 2015                       # earliest year offered; CCMAS-era listings
 LAST_YEAR = date.today().year + 1
 RANGES = {"1 month": 1, "3 months": 3, "6 months": 6, "1 year": 12, "2 years": 24}
-AI_BUDGET = int(os.environ.get("AI_BUDGET", "40"))    # most AI calls per load: no timeouts, no quota burn
+from hearing_scheduler.llm import is_local_model
+# most AI calls per load: no time-outs, no quota burn. A local model takes seconds per call, so fewer.
+AI_BUDGET = int(os.environ.get("AI_BUDGET", "20" if is_local_model() else "40"))
 
 c1, c2, c3, c4, c5 = st.columns([1.1, 1, 1, 1.1, 1.4])
 hearing_type = c1.selectbox("Hearing type", ["Tentative", "Advance"])
@@ -120,8 +122,11 @@ with tab_cal:
             "headerToolbar": {"left": "prev,next", "center": "title",
                               "right": "dayGridMonth,multiMonthYear,listMonth"},
             "buttonText": {"dayGridMonth": "Month", "multiMonthYear": "All months", "listMonth": "List"},
-            "multiMonthMaxColumns": 3, "dayMaxEvents": 2},
-            custom_css=".fc-event-title{white-space:normal;font-size:0.72rem;line-height:1.15}", key="cal")
+            "multiMonthMaxColumns": 3, "multiMonthMinWidth": 260, "dayMaxEvents": 2,
+            "height": "auto", "titleFormat": {"year": "numeric", "month": "long"}},
+            custom_css=".fc-event-title{white-space:normal;font-size:0.72rem;line-height:1.15}"
+                      ".fc .fc-toolbar{flex-wrap:wrap;gap:6px}.fc .fc-toolbar-title{font-size:1.25rem}",
+            key=f"cal-{year}-{month}-{span}")   # new key per range: the view resets instead of keeping the old one
         ev = (picked or {}).get("eventClick", {}).get("event") if isinstance(picked, dict) else None
         if ev:
             x = ev.get("extendedProps", {})

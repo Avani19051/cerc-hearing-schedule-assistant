@@ -81,7 +81,24 @@ def make_client():
     minute each time, which made the app look frozen. Busy-server errors get one quick retry instead
     (see _with_retry); everything else falls back to the rule version at once."""
     from openai import OpenAI
-    return OpenAI(max_retries=0, timeout=20)
+    return OpenAI(max_retries=0, timeout=llm_timeout())
+
+
+def is_local_model() -> bool:
+    """Ollama / LM Studio etc. on this machine: slower per call, no quota."""
+    base = os.environ.get("OPENAI_BASE_URL", "")
+    return any(h in base for h in ("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"))
+
+
+def llm_timeout() -> float:
+    """20 s for cloud APIs; 180 s for a local model, whose first call also loads it into memory."""
+    return float(os.environ.get("LLM_TIMEOUT", 180 if is_local_model() else 20))
+
+
+def no_think(prompt: str, model: str = "") -> str:
+    """Qwen3-style models think at length before answering; the /no_think switch turns that off,
+    which makes a local model several times faster on these short extraction tasks."""
+    return prompt + "\n/no_think" if "qwen3" in (model or "").lower() else prompt
 
 
 RETRY_ONCE = {"InternalServerError", "APITimeoutError", "ServiceUnavailableError"}   # 500/503/timeout: busy
@@ -179,7 +196,7 @@ class OpenAIExtractor:
         self.client, self.model = client, model
 
     def extract(self, note: str, as_of: Optional[date] = None) -> NoteExtraction:
-        msgs = [{"role": "system", "content": NOTE_PROMPT},
+        msgs = [{"role": "system", "content": no_think(NOTE_PROMPT, self.model)},
                 {"role": "user", "content": f"Today is {as_of or date.today():%d %b %Y}.\nNote: {note!r}"}]
         res = _parse_client(self.client)(model=self.model, messages=msgs, response_format=NoteExtraction,
                                          temperature=0)
@@ -297,7 +314,7 @@ class OpenAIBriefWriter:
                 + "\nFlags:\n- " + ("\n- ".join(f"{f.petition_number}: {f.detail}" for f in day_flags) or "none"))
         res = _parse_client(self.client)(
             model=self.model, temperature=0, response_format=DayBrief,
-            messages=[{"role": "system", "content": BRIEF_PROMPT}, {"role": "user", "content": data}])
+            messages=[{"role": "system", "content": no_think(BRIEF_PROMPT, self.model)}, {"role": "user", "content": data}])
         out = res.choices[0].message.parsed
         if out is None:
             return TemplateBriefWriter().write(d, hearings, petitions, flags)

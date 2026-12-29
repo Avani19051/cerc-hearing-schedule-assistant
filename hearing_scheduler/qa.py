@@ -249,7 +249,8 @@ class ScheduleAgent:
     def _ask(self, question: str) -> Answer:
         tools = self.data.tool_map()
         seen_n, seen_d, used = set(), set(), []
-        msgs = [{"role": "system", "content": AGENT_PROMPT.format(today=f"{self.today:%Y-%m-%d}")},
+        from .llm import no_think
+        msgs = [{"role": "system", "content": no_think(AGENT_PROMPT.format(today=f"{self.today:%Y-%m-%d}"), self.model)},
                 {"role": "user", "content": question}]
         for _ in range(self.max_steps):
             res = self.client.chat.completions.create(model=self.model, messages=msgs, tools=TOOLS, temperature=0)

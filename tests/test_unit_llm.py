@@ -370,3 +370,15 @@ def test_with_retry_retries_busy_errors_once_but_not_quota():
     with pytest.raises(RateLimitError):
         _with_retry(quota, wait=0)()
     assert len(calls) == 1
+
+
+def test_local_model_gets_long_timeout_and_no_think(monkeypatch):
+    from hearing_scheduler.llm import is_local_model, llm_timeout, no_think
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+    assert is_local_model() and llm_timeout() == 180
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    assert not is_local_model() and llm_timeout() == 20
+    monkeypatch.setenv("LLM_TIMEOUT", "45")
+    assert llm_timeout() == 45
+    assert no_think("P", "qwen3:4b").endswith("/no_think") and no_think("P", "gemini-flash-latest") == "P"

@@ -289,7 +289,7 @@ class LLMRag:
     def _llm_answer(self, question, ctx, hits, ret) -> "RagAnswer":
         res = self._parse(self.client)(
             model=self.model, temperature=0, response_format=LLMRagReply,
-            messages=[{"role": "system", "content": RAG_PROMPT},
+            messages=[{"role": "system", "content": __import__("hearing_scheduler.llm", fromlist=["no_think"]).no_think(RAG_PROMPT, self.model)},
                       {"role": "user", "content": f"Paragraphs:\n{ctx}\n\nQuestion: {question}"}])
         r = res.choices[0].message.parsed
         if r is None or not r.found:
