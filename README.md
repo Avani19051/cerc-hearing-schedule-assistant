@@ -19,7 +19,7 @@ The internship version read the Commission's hearing list from its case system (
 | Find connected matters listed on different days | ❌ | ✅ semantic search (MiniLM embeddings) |
 | Plain-English questions about the schedule | ❌ | ✅ tool-using agent; dates it did not get from a tool are removed |
 | Ask what an order said (RAG) | ❌ | ✅ quotes the paragraph with petition, date, para; every quote verified; "Not found" instead of guessing |
-| Evals, tests, database, Docker | ❌ | ✅ 21 tests, SQLite/PostgreSQL, Dockerfile |
+| Evals, tests, database, Docker | ❌ | ✅ 400 tests (unit + fuzz), SQLite/PostgreSQL, Dockerfile |
 | AI service down or out of credits | — | every AI step falls back to its rule-based version; the app shows a warning instead of crashing |
 | Secrets | token pasted in the notebook | read from environment / Colab secrets |
 
@@ -49,11 +49,40 @@ The internship version read the Commission's hearing list from its case system (
 | Order-note reading, rule baseline | 86% field accuracy (misses "deferred by a month", "first week of February"); run `evals` with an API key to compare the LLM |
 | Speed at 50× data (800 petitions, 6,400 order paragraphs) | 0.35 s full run, 18 MB peak, 2 ms per RAG question |
 
+## Stress-tested: where it broke, and what was fixed
+
+Three test agents tried to break it: one wrote unit tests for every function (100% line coverage),
+one threw random and malformed data at it (property-based tests with Hypothesis), and one load-tested it.
+They found 43 bugs; all are fixed and each one now has a test so it stays fixed.
+
+| What broke | Example | Fix |
+|---|---|---|
+| Bad CCMAS records crashed the parser | a petition number sent as a number, a day that is not an object | every bad record becomes a flag for a person |
+| Grounding could be fooled | the agent asks about a made-up petition, the tool echoes it back, the answer counts as "checked" | only real data counts; echoes, errors and "not found" prove nothing |
+| Dates in answer text were not checked | "listed on 30 Jan 2027" | dates in any format are checked against the data |
+| A blank quote passed the quote check | `""` is "in" every paragraph | a quote needs real words, and dates in the answer must be in the quote |
+| Off-topic questions got an answer | "What is the latest cricket score?" | match on words first, boost the latest/first order only after |
+| Note reader misread orders | "not disposed" read as disposed; "after ten weeks" missed | negation, more number words, unreadable gaps go to a person |
+| Real CCMAS data mixed with sample data | an empty reply showed 16 made-up hearings | sample data only when nothing real is given |
+| A closed flag could not be proven | closing a flag with no name, or a wrong id, did nothing silently | name required, wrong id raises an error |
+
+**Load test** (2 CPU cores, 3 GB memory cap, no LLM):
+
+| Petitions | Before | After |
+|---|---|---|
+| 10,000 | 42.8 s, 2.6 GB | 4.6 s, 0.5 GB |
+| 20,000 | out of memory | 14.7 s, 0.7 GB |
+| 50,000 | out of memory (needed ~37 GB) | 46.7 s, 1.4 GB |
+
+Search over 80,000 order paragraphs: 44 ms → 6 ms per question; subject search 390 ms → 4 ms.
+The fix: related-matters search no longer builds an N × N matrix (sparse blocks + connected components),
+order search scores with numpy and keeps only the top results, and day briefs group the data once.
+
 ## Quick start
 
 ```bash
 pip install -r requirements-full.txt   # or requirements.txt for a light install without PyTorch (TF-IDF search)
-python -m pytest -q tests          # 21 tests
+python -m pytest -q tests          # 400 tests
 streamlit run app.py               # web app on synthetic data
 ```
 
@@ -82,5 +111,5 @@ hearing_scheduler/
   pipeline.py             runs it all
   sample_data.py          synthetic CCMAS-shaped month with planted problems
 app.py                    Streamlit app for registry staff
-tests/                    21 tests (incl. fake-quote and invented-date cases)
+tests/                    400 unit + fuzz tests (fake quotes, invented dates, broken CCMAS data, ...)
 ```

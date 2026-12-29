@@ -53,8 +53,11 @@ def listing_vs_order(hearings: Sequence[Hearing], petitions: Dict[str, Petition]
                                   detail=f"Listed on {d:%d %b}, but the {order} says not before {ex.not_before:%d %b}.",
                                   human_action=f"Re-read the {order}. If the date in it is right, the listing needs "
                                                f"to be moved by the registry; if the order allows it, mark this checked."))
-            if ex.after_weeks and last and d < last + timedelta(weeks=ex.after_weeks):
-                due = last + timedelta(weeks=ex.after_weeks)
+            try:
+                due = last + timedelta(weeks=ex.after_weeks) if ex.after_weeks and last else None
+            except OverflowError:           # absurd gap from a misread note: the unclear-order flag covers it
+                due = None
+            if due and d < due:
                 flags.append(Flag(kind="listing_vs_order", found_by="rule", hearing_date=d, petition_number=num,
                                   detail=f"Listed on {d:%d %b}, but the {order} says after {ex.after_weeks} weeks "
                                          f"(on or after {due:%d %b}).",

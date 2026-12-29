@@ -16,7 +16,11 @@ from typing import Dict, List, Optional, Sequence
 
 from .models import DayBrief, Flag, Hearing, NoteExtraction, Petition
 
-WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "eight": 8}
+WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+            "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20}
+MAX_WEEKS = 104          # longer than two years is almost certainly a typo: a person should read it
+MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
+                                      "september", "october", "november", "december"], 1)}
 DEFAULT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
 NOTE_PROMPT = """You read order notes from hearings at India's Central Electricity Regulatory Commission.
@@ -34,6 +38,17 @@ BRIEF_PROMPT = """Write a short brief of one day's hearing list for CERC registr
 Use only the data given. Do not suggest, change or comment on any date. 3-5 plain sentences:
 what is listed (by type and theme), and what needs attention (use the flags given).
 watch_items: one short line per flag that needs a person, starting with the petition number."""
+
+
+def is_api_error(e: Exception) -> bool:
+    """True for failures of the API itself (no credits, bad key, network, server down).
+    A single malformed reply is not one of these: the next question can still use the LLM."""
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    names = {c.__name__ for c in type(e).__mro__}     # works whichever OpenAI-compatible SDK version is installed
+    return bool(names & {"APIError", "APIConnectionError", "APITimeoutError", "RateLimitError",
+                         "AuthenticationError", "PermissionDeniedError", "NotFoundError", "InternalServerError",
+                         "APIStatusError"})
 
 
 def make_client():
@@ -59,7 +74,7 @@ class RegexExtractor:
         if not t:
             return NoteExtraction(action="unknown", needs_human=True, evidence="")
 
-        if re.search(r"\bdisposed\b", low):
+        if re.search(r"(?<!not )(?<!un)\bdisposed\b", low):
             action = "dispose"
         elif re.search(r"orders? (is |are )?reserved|reserved for orders?", low):
             action = "reserve_order"
@@ -70,22 +85,33 @@ class RegexExtractor:
         else:
             action = "unknown"
 
+        unsure = False                      # something the note says that we could not read safely
         after = None
         m = re.search(r"after (\d+|" + "|".join(WORD_NUM) + r") weeks?", low)
         if m:
             after = int(m.group(1)) if m.group(1).isdigit() else WORD_NUM[m.group(1)]
+            if after > MAX_WEEKS:
+                after, unsure = None, True
+        elif re.search(r"after \w+ weeks?", low):
+            unsure = True                   # "after ninety weeks": a gap we can't read
 
         not_before = None
-        m2 = re.search(r"not before (\d{1,2})[./-](\d{1,2})[./-](\d{4})", low)
-        if m2:
-            try:
-                not_before = date(int(m2.group(3)), int(m2.group(2)), int(m2.group(1)))
-            except ValueError:
-                pass
+        m2 = re.search(r"not before (\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})\b", low)
+        m3 = re.search(r"not before (\d{1,2})(?:st|nd|rd|th)? (" + "|".join(MONTHS) + r"),? (\d{4})", low)
+        try:
+            if m2:
+                y = int(m2.group(3)) + (2000 if len(m2.group(3)) == 2 else 0)
+                not_before = date(y, int(m2.group(2)), int(m2.group(1)))
+            elif m3:
+                not_before = date(int(m3.group(3)), MONTHS[m3.group(2)], int(m3.group(1)))
+        except ValueError:
+            not_before = None               # e.g. 31.02.2027: impossible, so a person must read the order
+        if "not before" in low and not_before is None:
+            unsure = True
 
         if re.search(r"(request of|counsel for|on behalf of) the petitioner|petitioner (seeks|sought)", low):
             by = "petitioner"
-        elif re.search(r"respondents? (seeks?|sought)|(request of|counsel for) the respondent", low):
+        elif re.search(r"respondents? (seeks?|sought)|(request of|counsel for|on behalf of) the respondent", low):
             by = "respondent"
         elif "commission" in low:
             by = "commission"
@@ -93,10 +119,10 @@ class RegexExtractor:
             by = "unknown"
 
         vague = bool(re.search(r"sine die|settlement|convenience|tag with|connected matters", low))
-        ev = m.group(0) if m else (m2.group(0) if m2 else t[:60])
+        ev = m.group(0) if m else (m2.group(0) if m2 else (m3.group(0) if m3 else t[:60]))
         return NoteExtraction(action=action, not_before=not_before, after_weeks=after, requested_by=by,
-                              urgent=bool(re.search(r"urgent|priority", low)),
-                              needs_human=vague or action == "unknown", evidence=ev)
+                              urgent=bool(re.search(r"(?<!not )\b(urgent|priority)", low)),
+                              needs_human=vague or unsure or action == "unknown", evidence=ev)
 
 
 class OpenAIExtractor:
@@ -150,13 +176,37 @@ def extract_all(extractor, petitions: Sequence[Petition], as_of: Optional[date] 
 
 
 # ---------------------------------------------------------------- day brief
+_DAY_INDEX: dict = {}
+
+
+def _day_index(hearings: Sequence[Hearing], flags: Sequence[Flag]):
+    """Group hearings and flags once per month instead of scanning everything for every day
+    (the load test showed 18.7 s for briefs at 50,000 petitions with the old per-day scan)."""
+    c = _DAY_INDEX.get("last")
+    if not (c and c[0] is hearings and c[1] is flags and c[2] == (len(hearings), len(flags))):
+        by_day, flags_by_day, undated = {}, {}, {}
+        for h in hearings:
+            by_day.setdefault(h.hearing_date, []).append(h)
+        for f in flags:
+            if f.hearing_date is not None:
+                flags_by_day.setdefault(f.hearing_date, []).append(f)
+            elif f.petition_number:
+                undated.setdefault(f.petition_number, []).append(f)
+        # holding the lists themselves (not just their ids) means a new list can never be mistaken for this one
+        _DAY_INDEX["last"] = (hearings, flags, (len(hearings), len(flags)), (by_day, flags_by_day, undated))
+    return _DAY_INDEX["last"][3]
+
+
 def _day_facts(d: date, hearings: Sequence[Hearing], petitions: Dict[str, Petition], flags: Sequence[Flag]):
-    todays = [h for h in hearings if h.hearing_date == d]
+    by_day, flags_by_day, undated = _day_index(hearings, flags)
+    todays = by_day.get(d, [])
     nums = sorted({h.petition_number for h in todays})
     by_type = dict(Counter(h.petition_type for h in todays))
     items = [f"{n} [{petitions[n].petition_type if n in petitions else '?'}] "
              f"{petitions[n].subject if n in petitions else '(no record)'}" for n in nums]
-    day_flags = [f for f in flags if f.hearing_date == d or (f.petition_number in nums and f.hearing_date is None)]
+    day_flags = list(flags_by_day.get(d, [])) + [f for n in nums for f in undated.get(n, [])]
+    order = {id(f): i for i, f in enumerate(flags)}           # same order as before
+    day_flags.sort(key=lambda f: order[id(f)])
     return todays, nums, by_type, items, day_flags
 
 

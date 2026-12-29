@@ -45,14 +45,19 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
         holidays=None, as_of: Optional[date] = None, prefer_llm: bool = True, use_embeddings: bool = True,
         ccmas_url: Optional[str] = None, hearing_type: str = "Tentative", month: int = 1, year: int = 2027,
         briefs: bool = True, order_sheets=None) -> Result:
+    # Sample data only when nothing real was given at all. Never mix real CCMAS data with
+    # made-up petitions, holidays, dates or order sheets.
+    use_samples = payload is None and petitions is None and not ccmas_url
     if payload is None and ccmas_url:
         payload = CCMASClient(ccmas_url).fetch(hearing_type, month, year)
-    if payload is None or petitions is None:
-        s_payload, s_petitions, s_holidays = sample_month()
-        payload = payload or s_payload
-        petitions = petitions or s_petitions
-        holidays = holidays or s_holidays
+    if use_samples:
+        payload, petitions, s_holidays = sample_month()
+        holidays = holidays if holidays is not None else s_holidays
         as_of = as_of or AS_OF
+        if order_sheets is None:
+            order_sheets = make_order_sheets()
+    petitions = list(petitions or [])
+    order_sheets = list(order_sheets or [])
     as_of = as_of or date.today()
 
     hearings, issues, _ = parse_hearings(payload)                          # 1 rule
@@ -69,8 +74,7 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
                     CheckSettings(holidays=set(holidays or [])),
                     notes_by=extractor.kind, search_by="ai" if finder.backend != "tfidf" else "rule")  # 3 rule
 
-    sheets = order_sheets if order_sheets is not None else make_order_sheets()   # 7 RAG index
-    index = OrderIndex(build_chunks(sheets), use_embeddings=use_embeddings)
+    index = OrderIndex(build_chunks(order_sheets), use_embeddings=use_embeddings)   # 7 RAG index
     attach_evidence(flags, index)
 
     res = Result(hearings=hearings, petitions=by_num, notes=notes, flags=flags, groups=groups,

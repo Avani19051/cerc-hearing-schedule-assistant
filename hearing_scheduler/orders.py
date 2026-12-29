@@ -7,6 +7,8 @@ In real use, load the Commission's order PDFs instead (see load_order_texts).
 """
 from __future__ import annotations
 
+import re
+
 from datetime import date, timedelta
 from typing import List
 
@@ -67,7 +69,8 @@ def load_order_texts(folder: str) -> List[OrderSheet]:
     for f in sorted(pathlib.Path(folder).glob("*.txt")):
         pet, ymd = f.stem.rsplit("_", 1)
         d = date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:]))
-        paras = [p.strip() for p in f.read_text(encoding="utf-8").split("\n\n") if p.strip()]
+        text = f.read_text(encoding="utf-8").replace("\r\n", "\n")
+        paras = [p.strip() for p in re.split(r"\n[ \t]*\n", text) if p.strip()]   # a "blank" line may hold spaces
         num = pet.replace("-", "/")
         out.append(OrderSheet(doc_id=f.stem, petition_number=num, order_date=d,
                               title=f"Order in {num} dated {d:%d.%m.%Y}", paragraphs=paras))

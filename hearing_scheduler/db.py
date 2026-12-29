@@ -35,6 +35,12 @@ hearings_t = Table(
     Column("petition_type", String(10)),
 )
 
+runs_t = Table(            # one row per saved run, even a run with no flags, so the latest run is always known
+    "runs", meta,
+    Column("run_at", DateTime, primary_key=True),
+    Column("flag_count", Integer),
+)
+
 flags_t = Table(
     "flags", meta,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -61,7 +67,7 @@ def get_engine(url: Optional[str] = None):
 
 
 def save_month(eng, petitions: Iterable[Petition], hearings: Iterable[Hearing]):
-    p_rows = [p.model_dump() for p in petitions]
+    p_rows = list({p.petition_number: p.model_dump() for p in petitions}.values())   # last record wins
     h_rows = [h.model_dump() for h in hearings]
     with eng.begin() as c:
         c.execute(delete(petitions_t))
@@ -76,6 +82,7 @@ def save_flags(eng, flags: Iterable[Flag]) -> datetime:
     run_at = datetime.now()
     rows = [{**f.model_dump(), "run_at": run_at, "status": "open"} for f in flags]
     with eng.begin() as c:
+        c.execute(insert(runs_t), [{"run_at": run_at, "flag_count": len(rows)}])
         if rows:
             c.execute(insert(flags_t), rows)
     return run_at
@@ -83,7 +90,9 @@ def save_flags(eng, flags: Iterable[Flag]) -> datetime:
 
 def open_flags(eng) -> List[dict]:
     with eng.connect() as c:
-        last = c.execute(select(flags_t.c.run_at).order_by(flags_t.c.run_at.desc()).limit(1)).scalar()
+        last = c.execute(select(runs_t.c.run_at).order_by(runs_t.c.run_at.desc()).limit(1)).scalar()
+        if last is None:        # a database made before runs were recorded: fall back to the newest flags
+            last = c.execute(select(flags_t.c.run_at).order_by(flags_t.c.run_at.desc()).limit(1)).scalar()
         if last is None:
             return []
         q = (select(flags_t).where(flags_t.c.run_at == last, flags_t.c.status == "open")
@@ -95,6 +104,10 @@ def mark_flag(eng, flag_id: int, status: str, checked_by: str, comment: str = ""
     """A person closes a flag. This is the record of what a person checked."""
     if status not in {"done", "not_an_issue", "open"}:
         raise ValueError("status must be done, not_an_issue or open")
+    if not (checked_by or "").strip():
+        raise ValueError("checked_by is required: the audit trail must say who checked the flag")
     with eng.begin() as c:
-        c.execute(update(flags_t).where(flags_t.c.id == flag_id).values(
-            status=status, checked_by=checked_by, checked_at=datetime.now(), comment=comment))
+        res = c.execute(update(flags_t).where(flags_t.c.id == flag_id).values(
+            status=status, checked_by=checked_by.strip(), checked_at=datetime.now(), comment=comment))
+        if res.rowcount != 1:
+            raise LookupError(f"no flag with id {flag_id}")

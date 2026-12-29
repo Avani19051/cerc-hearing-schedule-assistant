@@ -26,7 +26,27 @@ PNUM = re.compile(r"\b\d{1,4}/[A-Z]{2,7}/\d{4}\b")
 RECENT = re.compile(r"\b(last|latest|recent|most recent|current|next)\b", re.I)
 EARLIEST = re.compile(r"\b(first|earlier|earliest|previous|initial)\b", re.I)
 ASKS_DIRECTION = re.compile(r"\b(direct\w*|order\w*|next|listed|listing|told|asked|decid\w*|happen\w*)\b", re.I)
-DIRECTION_WORDS = "list listed adjourned adjournment not before after weeks disposed reserved file reply tag notice"
+DIRECTION_WORDS = ("list listed adjourned adjournment not before after weeks disposed reserved file reply tag notice "
+                   "directed direction directions")
+
+
+MIN_RELEVANCE = 0.12      # a question must actually match the words of a paragraph, before any boost
+BOOST = 0.5               # "last/first order" questions: strong enough to always pick the right order
+
+
+class Score(float):
+    """A ranking score that also remembers how well the words matched before boosts.
+    Behaves as a float, so (chunk, score) tuples work as before."""
+    raw: float = 0.0
+
+    def __new__(cls, final: float, raw: float):
+        obj = super().__new__(cls, final)
+        obj.raw = raw
+        return obj
+
+
+def relevance(score) -> float:
+    return float(getattr(score, "raw", score))
 
 
 class Chunk(BaseModel):
@@ -58,12 +78,16 @@ class OrderIndex:
         from sklearn.feature_extraction.text import TfidfVectorizer
         self.chunks = list(chunks)
         texts = [c.text for c in self.chunks]          # petition filtering is done by metadata, not words
-        self.tfidf = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, stop_words="english").fit(texts)
         from sklearn.preprocessing import normalize
         self._normalize = normalize
-        self.T = normalize(self.tfidf.transform(texts))          # sparse: memory grows with words used, not vocab
+        try:
+            self.tfidf = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, stop_words="english").fit(texts)
+            self.T = normalize(self.tfidf.transform(texts))      # sparse: memory grows with words used, not vocab
+        except ValueError:            # no order sheets, or nothing but empty / stop-word paragraphs
+            self.tfidf, self.T = None, None
         self.backend, self.E, self._model, self.w_emb = "tfidf", None, None, w_emb
-        if use_embeddings:
+        self._qcache = {}
+        if use_embeddings and self.chunks and self.tfidf is not None:
             try:
                 from sentence_transformers import SentenceTransformer
                 self._model = SentenceTransformer(model_name)
@@ -97,6 +121,9 @@ class OrderIndex:
             # two-step retrieval: "what was decided about Khavda?" -> find the petition by subject,
             # then read that petition's directions
             first = self._search(query, None, 1, expand=False)
+            if not first or relevance(first[0][1]) < MIN_RELEVANCE:
+                # nothing in the orders matches the subject: don't read some random petition's directions
+                return self._search(query, None, k, expand=False)
             if first:
                 petition_number = first[0][0].petition_number
                 # step 2 searches for directions only: the subject words already did their job in step 1
@@ -111,26 +138,38 @@ class OrderIndex:
         # score only the rows we need: one petition's paragraphs when a petition is named
         rows = self.by_petition.get(petition_number, np.array([], dtype=int)) if petition_number \
             else np.arange(len(self.chunks))
-        if len(rows) == 0:
+        if len(rows) == 0 or self.tfidf is None:
             return []
-        q_t = self._normalize(self.tfidf.transform([kw_query]))
+        q_t = self._qcache.get(kw_query)
+        if q_t is None:            # same query for every flag in attach_evidence: transform it once
+            q_t = self._normalize(self.tfidf.transform([kw_query]))
+            if len(self._qcache) > 256:
+                self._qcache.clear()
+            self._qcache[kw_query] = q_t
         score = (self.T[rows] @ q_t.T).toarray().ravel()
         if self.E is not None:
             q_e = self._model.encode([query], normalize_embeddings=True)[0]
             score = self.w_emb * (self.E[rows] @ q_e) + (1 - self.w_emb) * score
         want_recent = bool(RECENT.search(query)) or (recent_default and not EARLIEST.search(query))
         want_first = bool(EARLIEST.search(query)) and not want_recent
-        ranked = []
-        for j, i in enumerate(rows):
-            c = self.chunks[i]
-            s = float(score[j]) - (0.3 if self.boiler[i] else 0.0)
-            if want_recent and c.order_date == self.latest[c.petition_number]:
-                s += 0.15          # "last order" questions should land on the newest order
-            if want_first and c.order_date == self.earliest[c.petition_number]:
-                s += 0.15
-            ranked.append((c, s))
-        ranked.sort(key=lambda x: -x[1])
-        return ranked[:k]
+        boiler = self.boiler[rows]
+        final = score - np.where(boiler, 0.3, 0.0)
+        if want_recent or want_first:
+            target = self.latest if want_recent else self.earliest
+            on_target = np.array([self.chunks[i].order_date == target[self.chunks[i].petition_number] for i in rows])
+            # boost only paragraphs that already match and are not boilerplate
+            # (when the petition is named, the right order is known from its date even if few words match)
+            eligible = on_target & ~boiler & ((score > 1e-9) | bool(petition_number))
+            final = final + np.where(eligible, BOOST, 0.0)
+            if petition_number:
+                score = np.where(eligible, np.maximum(score, MIN_RELEVANCE), score)
+        k = min(k, len(rows))
+        if k <= 0:
+            return []
+        top = np.argpartition(-final, k - 1)[:k] if k < len(rows) else np.arange(len(rows))
+        ranked = [(self.chunks[rows[j]], Score(float(final[j]), float(score[j]))) for j in top]
+        ranked.sort(key=lambda x: (-float(x[1]), x[0].chunk_id))
+        return ranked
 
 
 # ---------------------------------------------------------------- answers
@@ -159,18 +198,35 @@ def _clean(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[“”\"']", "", s)).strip().lower()
 
 
+DATE_IN_TEXT = re.compile(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b")
+
+
+def _real_quote(q: str) -> bool:
+    """A quote must carry real words: blank, '""' or a single word proves nothing."""
+    c = _clean(q or "")
+    return len(c.split()) >= 3 and sum(ch.isalnum() for ch in c) >= 15
+
+
 def verify(ans: RagAnswer, chunks: Sequence[Chunk]) -> RagAnswer:
-    """Every citation must point to a retrieved chunk and its quote must appear in it."""
+    """Every citation must point to a retrieved chunk and its quote must appear in it word for word.
+    Dates and petition numbers in the answer must appear in the quoted words."""
     by_id = {c.chunk_id: c for c in chunks}
     good, bad = [], []
     for c in ans.citations:
         ch = by_id.get(c.chunk_id)
-        (good if ch is not None and c.quote and _clean(c.quote) in _clean(ch.text) else bad).append(c)
+        ok = ch is not None and _real_quote(c.quote) and _clean(c.quote) in _clean(ch.text)
+        (good if ok else bad).append(c)
+    quoted = " ".join(_clean(c.quote) for c in good)
+    # the citation line itself ("106/TT/2026, order dated 18.12.2026") is also backed by the chunk
+    quoted += " " + " ".join(_clean(f"{by_id[c.chunk_id].petition_number} {by_id[c.chunk_id].order_date:%d.%m.%Y}")
+                             for c in good)
+    facts = DATE_IN_TEXT.findall(ans.answer) + PNUM.findall(ans.answer.upper())
+    unsupported = [f for f in facts if _clean(f) not in quoted]
     ans.citations = good
     ans.sources = [by_id[c.chunk_id].cite() for c in good]
-    ans.verified = bool(good) and not bad
-    if bad:
-        ans.answer += " [Check needed: part of this answer cited text that is not in the order sheets.]"
+    ans.verified = bool(good) and not bad and not unsupported
+    if bad or unsupported:
+        ans.answer += " [Check needed: part of this answer is not backed by the quoted order text.]"
     return ans
 
 
@@ -215,7 +271,7 @@ class LLMRag:
     def ask(self, question: str, petition_number: Optional[str] = None) -> RagAnswer:
         hits = self.index.search(question, petition_number)
         ret = [c.chunk_id for c, _ in hits]
-        if not hits or hits[0][1] < self.min_score or unknown_names(question, self.index):
+        if not hits or relevance(hits[0][1]) < self.min_score or unknown_names(question, self.index):
             return RagAnswer(question=question, answer=NOT_FOUND, retrieved=ret, verified=True, engine=self.name)
         ctx = "\n".join(f"[{c.chunk_id}] ({c.cite()}) {c.text}" for c, _ in hits)
         try:
@@ -223,7 +279,9 @@ class LLMRag:
                 raise self._dead
             return self._llm_answer(question, ctx, hits, ret)
         except Exception as e:              # API down, no credits, bad key: answer from the paragraph itself
-            self._dead = e
+            from .llm import is_api_error
+            if is_api_error(e):             # only a real API failure switches the LLM off for the session
+                self._dead = e
             a = ExtractiveRag(self.index, self.min_score).ask(question, petition_number)
             a.engine = f"extractive (LLM failed: {type(e).__name__})"
             return a
@@ -250,7 +308,7 @@ class ExtractiveRag:
     def ask(self, question: str, petition_number: Optional[str] = None) -> RagAnswer:
         hits = self.index.search(question, petition_number)
         ret = [c.chunk_id for c, _ in hits]
-        if not hits or hits[0][1] < self.min_score or unknown_names(question, self.index):
+        if not hits or relevance(hits[0][1]) < self.min_score or unknown_names(question, self.index):
             return RagAnswer(question=question, answer=NOT_FOUND, retrieved=ret, verified=True, engine=self.name)
         c = hits[0][0]
         return verify(RagAnswer(question=question, answer=f"{c.text} ({c.cite()})",

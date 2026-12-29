@@ -19,6 +19,44 @@ from pydantic import BaseModel, Field, ValidationError
 from .models import Flag, Hearing, Petition
 
 PNUM = re.compile(r"\b\d{1,4}/[A-Z]{2,7}/\d{4}\b")
+# loose form for checking answers: "999/mp/2026", "999 / MP / 2026", "999/MP/26" are all the same petition
+PNUM_LOOSE = re.compile(r"\b(\d{1,5})\s*/\s*([A-Za-z]{2,7})\s*/\s*(\d{4}|\d{2})\b")
+MON = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+DATE_ISO = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+DATE_DMY = re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b")
+DATE_WORDS = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + MON + r")[a-z]*\.?,?(?:\s+(\d{4}))?\b", re.I)
+DATE_WORDS_US = re.compile(r"\b(" + MON + r")[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?(?:\s+(\d{4}))?\b", re.I)
+ECHO_KEYS = {"query", "from", "to", "petition_type"}     # tool inputs repeated back: not facts from the data
+
+
+def norm_pnum(n: str) -> str:
+    m = PNUM_LOOSE.fullmatch(n.strip())
+    if not m:
+        return n.strip().upper()
+    y = m[3] if len(m[3]) == 4 else "20" + m[3]
+    return f"{int(m[1])}/{m[2].upper()}/{y}"
+
+
+def pnums_in(text: str) -> List[str]:
+    return list(dict.fromkeys(norm_pnum(m.group(0)) for m in PNUM_LOOSE.finditer(text or "")))
+
+
+def dates_in(text: str) -> List[tuple]:
+    """(year or None, month, day) for every date written in the text, in any common format."""
+    out, mon = [], {m: i for i, m in enumerate(MON.split("|"), 1)}
+    blank = text or ""
+    for m in DATE_ISO.finditer(blank):
+        out.append((int(m[1]), int(m[2]), int(m[3])))
+    blank = DATE_ISO.sub(" ", blank)
+    for m in DATE_DMY.finditer(blank):
+        out.append((int(m[3]), int(m[2]), int(m[1])))
+    blank = DATE_DMY.sub(" ", PNUM_LOOSE.sub(" ", blank))
+    for m in DATE_WORDS.finditer(blank):
+        out.append((int(m[3]) if m[3] else None, mon[m[2][:3].lower()], int(m[1])))
+    blank = DATE_WORDS.sub(" ", blank)
+    for m in DATE_WORDS_US.finditer(blank):
+        out.append((int(m[3]) if m[3] else None, mon[m[1][:3].lower()], int(m[2])))
+    return out
 
 
 class Answer(BaseModel):
@@ -64,8 +102,11 @@ class ScheduleData:
 
     def search_subject(self, query: str, k: int = 5) -> dict:
         if self.finder is None:
-            q = query.lower()
-            hits = [(n, 1.0) for n, p in self.petitions.items() if any(w in p.subject.lower() for w in q.split())]
+            from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+            words = [w for w in re.findall(r"[a-z0-9]+", (query or "").lower())
+                     if len(w) >= 3 and w not in ENGLISH_STOP_WORDS]
+            hits = [(n, 1.0) for n, p in self.petitions.items()
+                    if words and any(re.search(rf"\b{re.escape(w)}", (p.subject or "").lower()) for w in words)]
         else:
             hits = self.finder.search(query, k)
         out = []
@@ -127,6 +168,16 @@ Reply with ONLY a JSON object: {{"answer": str, "petition_numbers": [str], "date
 List in petition_numbers and dates every petition number and date your answer mentions."""
 
 
+def facts_view(tool: str, result) -> dict:
+    """The part of a tool result that is data. Error messages, inputs echoed back and
+    'not found' replies prove nothing, so an invented number or date can't be laundered through them."""
+    if not isinstance(result, dict) or "error" in result:
+        return {}
+    if tool == "find_petition" and not result.get("found"):
+        return {}
+    return {k: v for k, v in result.items() if k not in ECHO_KEYS}
+
+
 def _collect(obj, nums: set, dates: set):
     """Every petition number and date that appeared in tool results."""
     if isinstance(obj, dict):
@@ -138,7 +189,7 @@ def _collect(obj, nums: set, dates: set):
     elif isinstance(obj, date):
         dates.add(obj)
     elif isinstance(obj, str):
-        nums.update(PNUM.findall(obj))
+        nums.update(pnums_in(obj))
         try:
             dates.add(datetime.strptime(obj, "%Y-%m-%d").date())
         except ValueError:
@@ -146,18 +197,25 @@ def _collect(obj, nums: set, dates: set):
 
 
 def ground(ans: Answer, seen_nums: set, seen_dates: set) -> Answer:
-    """Drop anything the tools did not return. If something had to be dropped, say so."""
-    bad_n = [n for n in ans.petition_numbers if n not in seen_nums]
-    bad_d = [d for d in ans.dates if d not in seen_dates]
-    for n in PNUM.findall(ans.answer):
-        if n not in seen_nums and n not in bad_n:
+    """Drop anything the tools did not return. If something had to be dropped, say so.
+    Checks the listed fields AND every petition number and date written in the answer text."""
+    seen_n = {norm_pnum(n) for n in seen_nums}
+    bad_n = [n for n in ans.petition_numbers if norm_pnum(n) not in seen_n]
+    bad_d = [str(d) for d in ans.dates if d not in seen_dates]
+    for n in pnums_in(ans.answer):
+        if n not in seen_n and n not in bad_n:
             bad_n.append(n)
+    for (y, mth, dy) in dates_in(ans.answer):
+        ok = any(d.month == mth and d.day == dy and (y is None or d.year == y) for d in seen_dates)
+        label = f"{dy:02d}.{mth:02d}" + (f".{y}" if y else "")
+        if not ok and label not in bad_d:
+            bad_d.append(label)
     if bad_n or bad_d:
         ans.grounded = False
-        ans.petition_numbers = [n for n in ans.petition_numbers if n in seen_nums]
+        ans.petition_numbers = [n for n in ans.petition_numbers if norm_pnum(n) in seen_n]
         ans.dates = [d for d in ans.dates if d in seen_dates]
         ans.answer += (" [Check needed: the answer mentioned "
-                       + ", ".join([*bad_n, *(str(d) for d in bad_d)]) + ", which the schedule data did not return.]")
+                       + ", ".join([*bad_n, *bad_d]) + ", which the schedule data did not return.]")
     return ans
 
 
@@ -181,7 +239,9 @@ class ScheduleAgent:
                 raise self._dead
             return self._ask(question)
         except Exception as e:              # API down, no credits, bad key: keep answering from the data
-            self._dead = e
+            from .llm import is_api_error
+            if is_api_error(e):             # one malformed reply must not switch the LLM off for the session
+                self._dead = e
             a = OfflineQA(self.data, year=self.today.year).ask(question)
             a.tools_used = a.tools_used + [f"(LLM failed: {type(e).__name__}; offline answer)"]
             return a
@@ -209,7 +269,7 @@ class ScheduleAgent:
                     result = fn(**json.loads(c.function.arguments or "{}")) if fn else {"error": "unknown tool"}
                 except Exception as e:      # bad arguments go back to the model instead of crashing
                     result = {"error": f"{type(e).__name__}: {e}"}
-                _collect(result, seen_n, seen_d)
+                _collect(facts_view(c.function.name, result), seen_n, seen_d)
                 used.append(c.function.name)
                 self.trace.append(f"{c.function.name}({c.function.arguments})")
                 msgs.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps(result, default=str)})
@@ -236,17 +296,24 @@ class OfflineQA:
     def __init__(self, data: ScheduleData, year: int = 2027):
         self.data, self.year = data, year
 
-    def _day(self, q: str) -> Optional[date]:
-        m = re.search(r"(\d{4})-(\d{2})-(\d{2})", q)
-        if m:
-            return date(int(m[1]), int(m[2]), int(m[3]))
-        m = re.search(r"\b(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*", q.lower())
-        if m:
-            return date(self.year, MONTHS[m[2]], int(m[1]))
-        return None
+    def _day(self, q: str):
+        """A date in the question; "invalid" when one is written but does not exist (31 Feb)."""
+        m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", q)
+        parts = (int(m[1]), int(m[2]), int(m[3])) if m else None
+        if parts is None:
+            m = re.search(r"\b(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*", q.lower())
+            parts = (self.year, MONTHS[m[2]], int(m[1])) if m else None
+        if parts is None:
+            return None
+        try:
+            return date(*parts)
+        except ValueError:
+            return "invalid"
 
     def ask(self, question: str) -> Answer:
-        q = question.strip()
+        q = (question or "").strip()
+        if not re.search(r"[A-Za-z0-9]", q):
+            return Answer(answer="Please type a question, e.g. 'When is 107/MP/2026 listed?'", grounded=False)
         nums = PNUM.findall(q.upper())
         if nums:
             info = self.data.find_petition(nums[0])
@@ -259,7 +326,14 @@ class OfflineQA:
                           petition_numbers=[nums[0]], dates=info["listed_on"],
                           tools_used=["find_petition", "open_flags"])
         d = self._day(q)
-        if d and re.search(r"how many|count|number of", q.lower()) is None:
+        asks_count = re.search(r"how many|count|number of", q.lower()) is not None
+        if d == "invalid":
+            return Answer(answer="That date does not exist in the calendar; please check it.", grounded=False)
+        if d and asks_count:
+            r = self.data.hearings_on(d.isoformat())
+            return Answer(answer=f"{r['count']} matter(s) are listed on {d:%a %d %b}.", dates=[d],
+                          tools_used=["hearings_on"])
+        if d:
             r = self.data.hearings_on(d.isoformat())
             listed = ", ".join(m["petition_number"] for m in r["matters"]) or "nothing"
             return Answer(answer=f"{r['count']} matter(s) on {d:%a %d %b}: {listed}.",
