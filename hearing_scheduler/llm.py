@@ -143,8 +143,7 @@ def extract_all(extractor, petitions: Sequence[Petition], as_of: Optional[date] 
             out[p.petition_number] = extractor.extract(p.notes, as_of)
         except Exception as e:
             dead = dead or e
-            ex = fallback.extract(p.notes, as_of)
-            ex.needs_human = True
+            ex = fallback.extract(p.notes, as_of)   # the baseline's own "needs a person" judgement stands
             ex.evidence = f"LLM failed ({type(e).__name__}); baseline used: {ex.evidence}"
             out[p.petition_number] = ex
     return out
