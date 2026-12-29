@@ -1,7 +1,8 @@
 FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-full.txt .
+RUN pip install --no-cache-dir -r requirements-full.txt
 COPY hearing_scheduler/ hearing_scheduler/
 COPY tests/ tests/
 COPY app.py pytest.ini ./

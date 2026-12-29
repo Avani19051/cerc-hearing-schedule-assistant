@@ -1,3 +1,4 @@
+# Light set: runs the app (used by Streamlit Community Cloud). Search falls back to TF-IDF.
 pydantic>=2.6
 requests>=2.31
 sqlalchemy>=2.0
@@ -7,5 +8,3 @@ pandas>=2.0
 streamlit>=1.35
 streamlit-calendar>=1.2
 openai>=1.40
-sentence-transformers>=2.7
-pytest>=8.0

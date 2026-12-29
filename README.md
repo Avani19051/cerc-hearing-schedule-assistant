@@ -52,7 +52,7 @@ The internship version read the Commission's hearing list from its case system (
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-full.txt   # or requirements.txt for a light install without PyTorch (TF-IDF search)
 python -m pytest -q tests          # 21 tests
 streamlit run app.py               # web app on synthetic data
 ```

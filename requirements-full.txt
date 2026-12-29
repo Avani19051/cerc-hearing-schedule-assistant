@@ -1,0 +1,4 @@
+# Everything: adds MiniLM embeddings (PyTorch, ~1-2 GB) and the test runner. Use on your laptop / Colab.
+-r requirements.txt
+sentence-transformers>=2.7
+pytest>=8.0
