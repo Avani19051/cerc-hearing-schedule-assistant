@@ -182,16 +182,29 @@ def get_extractor(prefer_llm: bool = True):
     return RegexExtractor()
 
 
+class BudgetSpent(Exception):
+    """The run used its allowance of AI calls; the rest go to the rule baseline (no waiting, no quota)."""
+
+
 def extract_all(extractor, petitions: Sequence[Petition], as_of: Optional[date] = None,
-                fallback=None) -> Dict[str, NoteExtraction]:
+                fallback=None, budget: Optional[int] = None) -> Dict[str, NoteExtraction]:
     """Read every note. If the LLM fails on one note, that note uses the baseline and is marked
-    for a person to read, so a failure never turns into a silent wrong answer."""
+    for a person to read, so a failure never turns into a silent wrong answer.
+    `budget` caps the AI calls in one run, so a long date range can't time out or burn the quota."""
     fallback = fallback or RegexExtractor()
     out, dead = {}, None
+    used = 0
     for p in petitions:
         try:
             if dead:                     # the LLM already failed once this run: don't keep paying the wait
                 raise dead
+            if getattr(extractor, "kind", "rule") == "ai" and budget is not None:
+                if used >= budget:
+                    ex = fallback.extract(p.notes, as_of)
+                    ex.evidence = f"AI budget for this run used; baseline used: {ex.evidence}"
+                    out[p.petition_number] = ex
+                    continue
+                used += 1
             out[p.petition_number] = extractor.extract(p.notes, as_of)
         except Exception as e:
             if dead is None:

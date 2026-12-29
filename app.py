@@ -23,20 +23,40 @@ st.title("Hearing Schedule")
 st.caption("Dates are read from CCMAS and never changed here. Flags tell staff what to check.")
 
 import os
-c1, c2, c3, c4 = st.columns(4)
+import calendar as _cal
+
+FIRST_YEAR = 2015                       # earliest year offered; CCMAS-era listings
+LAST_YEAR = date.today().year + 1
+RANGES = {"1 month": 1, "3 months": 3, "6 months": 6, "1 year": 12, "2 years": 24}
+AI_BUDGET = int(os.environ.get("AI_BUDGET", "40"))    # most AI calls per load: no timeouts, no quota burn
+
+c1, c2, c3, c4, c5 = st.columns([1.1, 1, 1, 1.1, 1.4])
 hearing_type = c1.selectbox("Hearing type", ["Tentative", "Advance"])
-month = c2.selectbox("Month", list(range(1, 13)), index=0)
-year = c3.selectbox("Year", list(range(2025, 2029)), index=2)
-use_llm = c4.toggle("Use AI (needs OPENAI_API_KEY)", value=bool(os.environ.get("OPENAI_API_KEY")))
+month = c2.selectbox("From month", list(range(1, 13)), index=0, format_func=lambda m: _cal.month_name[m])
+years = list(range(LAST_YEAR, FIRST_YEAR - 1, -1))
+year = c3.selectbox("From year", years, index=years.index(2027) if 2027 in years else 0)
+span = RANGES[c4.selectbox("Show", list(RANGES), index=0,
+                           help="How many months to load. Longer ranges make one CCMAS call per month.")]
+use_llm = c5.toggle("Use AI (needs OPENAI_API_KEY)", value=bool(os.environ.get("OPENAI_API_KEY")),
+                    help=f"At most {AI_BUDGET} AI calls per load (set AI_BUDGET to change); the rest use the "
+                         "rule versions, so long ranges never time out.")
+end_y, end_m = divmod((year * 12 + month - 1) + span - 1, 12)
+end_m += 1
+st.caption(f"Showing {_cal.month_abbr[month]} {year} – {_cal.month_abbr[end_m]} {end_y}")
 
 
-@st.cache_resource(show_spinner="Reading the schedule…")
-def load(hearing_type, month, year, use_llm):
+@st.cache_resource(show_spinner="Reading the schedule…", max_entries=12)
+def load(hearing_type, month, year, span, use_llm):
     url = os.environ.get("CCMAS_URL")
-    return run(ccmas_url=url, hearing_type=hearing_type, month=month, year=year, prefer_llm=use_llm)
+    return run(ccmas_url=url, hearing_type=hearing_type, month=month, year=year, months=span,
+               prefer_llm=use_llm, ai_budget=AI_BUDGET)
 
 
-res = load(hearing_type, month, year, use_llm)
+try:
+    res = load(hearing_type, month, year, span, use_llm)
+except Exception as e:                       # e.g. CCMAS unreachable: say so instead of a stack trace
+    st.error(f"Could not read the schedule: {e}")
+    st.stop()
 if not os.environ.get("CCMAS_URL"):
     st.info("Showing synthetic sample data (CCMAS_URL not set). Nothing here is real CERC data.")
 
@@ -92,11 +112,15 @@ with tab_cal:
                            "extendedProps": {"date": d.isoformat(), "matters": matters}})
         st.caption("Each bar: total matters that day, by petition type. Red ⚠ = a person must check something "
                    "before the hearing. Click a day's bar for details. Dates come from CCMAS and are never changed here.")
+        end_excl = date(end_y + (end_m == 12), end_m % 12 + 1, 1)
         picked = calendar(events=events, options={
-            "initialView": "dayGridMonth", "initialDate": f"{year}-{month:02d}-01", "editable": False,
-            "eventDisplay": "block",
-            "headerToolbar": {"left": "", "center": "title", "right": "dayGridMonth,listMonth"},
-            "buttonText": {"dayGridMonth": "Month", "listMonth": "List"}},
+            "initialView": "dayGridMonth" if span == 1 else "multiMonthYear",
+            "initialDate": f"{year}-{month:02d}-01", "editable": False, "eventDisplay": "block",
+            "validRange": {"start": f"{year}-{month:02d}-01", "end": end_excl.isoformat()},
+            "headerToolbar": {"left": "prev,next", "center": "title",
+                              "right": "dayGridMonth,multiMonthYear,listMonth"},
+            "buttonText": {"dayGridMonth": "Month", "multiMonthYear": "All months", "listMonth": "List"},
+            "multiMonthMaxColumns": 3, "dayMaxEvents": 2},
             custom_css=".fc-event-title{white-space:normal;font-size:0.72rem;line-height:1.15}", key="cal")
         ev = (picked or {}).get("eventClick", {}).get("event") if isinstance(picked, dict) else None
         if ev:

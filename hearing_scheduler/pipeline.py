@@ -23,7 +23,7 @@ from .models import DayBrief, Flag, Hearing, NoteExtraction, Petition
 from .orders import make_order_sheets
 from .qa import ScheduleData, get_qa
 from .rag import OrderIndex, attach_evidence, build_chunks, get_rag
-from .sample_data import AS_OF, sample_month
+from .sample_data import AS_OF, sample_month, sample_range
 from .search import RelatedFinder
 
 
@@ -44,18 +44,29 @@ class Result:
 def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = None,
         holidays=None, as_of: Optional[date] = None, prefer_llm: bool = True, use_embeddings: bool = True,
         ccmas_url: Optional[str] = None, hearing_type: str = "Tentative", month: int = 1, year: int = 2027,
-        briefs: bool = True, order_sheets=None) -> Result:
+        briefs: bool = True, order_sheets=None, months: int = 1, ai_budget: Optional[int] = 40) -> Result:
+    """months: how many consecutive months to load, starting at month/year.
+    ai_budget: most AI calls (note reading + day briefs) one run may make; the rest use the rule
+    versions, so a long range never times out or eats the API quota. None = no cap."""
     # Sample data only when nothing real was given at all. Never mix real CCMAS data with
     # made-up petitions, holidays, dates or order sheets.
     use_samples = payload is None and petitions is None and not ccmas_url
     if payload is None and ccmas_url:
-        payload = CCMASClient(ccmas_url).fetch(hearing_type, month, year)
+        days, y, m = [], year, month
+        for _ in range(max(1, months)):                       # one CCMAS call per month, merged
+            days += CCMASClient(ccmas_url).fetch(hearing_type, m, y).get("hearingMonthWiseBeanList") or []
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        payload = {"hearingMonthWiseBeanList": days}
     if use_samples:
-        payload, petitions, s_holidays = sample_month()
+        if (year, month, months) == (2027, 1, 1):
+            payload, petitions, s_holidays = sample_month()
+            s_sheets, s_as_of = None, AS_OF
+        else:
+            payload, petitions, s_holidays, s_sheets, s_as_of = sample_range(year, month, months)
         holidays = holidays if holidays is not None else s_holidays
-        as_of = as_of or AS_OF
+        as_of = as_of or s_as_of
         if order_sheets is None:
-            order_sheets = make_order_sheets()
+            order_sheets = s_sheets if s_sheets is not None else make_order_sheets()
     petitions = list(petitions or [])
     order_sheets = list(order_sheets or [])
     as_of = as_of or date.today()
@@ -66,7 +77,10 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
     from . import llm as _llm
     _llm.LAST_LLM_ERROR.clear()
     extractor = get_extractor(prefer_llm)                                   # 2 AI
-    notes = extract_all(extractor, petitions, as_of)
+    notes = extract_all(extractor, petitions, as_of, budget=ai_budget)
+    ai_calls = sum(1 for n in notes.values() if not n.evidence.startswith(("LLM failed", "AI budget"))) \
+        if extractor.kind == "ai" else 0
+    over_budget = sum(1 for n in notes.values() if n.evidence.startswith("AI budget"))
     llm_failed = any(n.evidence.startswith("LLM failed") for n in notes.values())
 
     finder = RelatedFinder(petitions, use_embeddings=use_embeddings)        # 4 AI
@@ -80,12 +94,20 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
     attach_evidence(flags, index)
 
     res = Result(hearings=hearings, petitions=by_num, notes=notes, flags=flags, groups=groups,
-                 used={"notes": extractor.name + (" (LLM failed; baseline used)" if llm_failed else ""), "connected_matters": finder.backend, "order_index": index.backend},
+                 used={"notes": extractor.name + (" (LLM failed; baseline used)" if llm_failed else "")
+                       + (f" (AI on {ai_calls}, rule baseline on {over_budget}: AI budget)" if over_budget else ""), "connected_matters": finder.backend, "order_index": index.backend},
                  index=index)
     if briefs:                                                               # 5 AI
         writer, fallback = get_brief_writer(prefer_llm), TemplateBriefWriter()
         res.used["briefs"] = writer.name
+        left = None if ai_budget is None else max(0, ai_budget - ai_calls)
         for d in sorted({h.hearing_date for h in hearings}):
+            if writer is not fallback and left is not None:
+                if left <= 0:                    # budget spent: template briefs for the remaining days
+                    writer = fallback
+                    res.used["briefs"] = res.used["briefs"] + " (then template: AI budget)"
+                else:
+                    left -= 1
             try:
                 res.briefs[d] = writer.write(d, hearings, by_num, flags)
             except Exception as e:          # API down, no credits, bad key: never take the app down

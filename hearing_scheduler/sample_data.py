@@ -9,6 +9,7 @@ It deliberately contains the problems the tool should catch:
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Dict, List, Tuple
@@ -72,13 +73,18 @@ ROWS = [
 ]
 
 
-def make_petitions() -> List[Petition]:
+def _pnum(i: int, t: str, base: int = 101, year: int = 2026) -> str:
+    return f"{base + i}/{t or 'MP'}/{year}"
+
+
+def make_petitions(rows=None, base: int = 101, shift: timedelta = timedelta(0)) -> List[Petition]:
     out = []
-    for i, (t, subj, note, adj, _listed, last) in enumerate(ROWS):
+    for i, (t, subj, note, adj, _listed, last) in enumerate(rows or ROWS):
+        filed = date(2026, 3, 1) + timedelta(days=11 * i) + shift
         out.append(Petition(
-            petition_number=f"{101 + i}/{t or 'MP'}/2026",
+            petition_number=_pnum(i, t, base, (date(2026, 3, 1) + shift).year),
             petition_type=t if t else "UNKNOWN",
-            subject=subj, filed_on=date(2026, 3, 1) + timedelta(days=11 * i),
+            subject=subj, filed_on=filed,
             last_hearing=last, adjournments=adj, notes=note))
     return out
 
@@ -87,12 +93,13 @@ def _ccmas_date(d: date) -> str:
     return d.strftime("%a %b %d 00:00:00 IST %Y")
 
 
-def make_ccmas_payload() -> dict:
-    """tentativeHearingSearch-shaped payload for January 2027, including messy records."""
+def make_ccmas_payload(rows=None, base: int = 101, shift: timedelta = timedelta(0)) -> dict:
+    """tentativeHearingSearch-shaped payload for January 2027 (or a shifted copy), including messy records."""
+    pyear = (date(2026, 3, 1) + shift).year
     by_day: Dict[date, list] = defaultdict(list)
-    for i, (t, _s, _n, _a, listed, _l) in enumerate(ROWS):
+    for i, (t, _s, _n, _a, listed, _l) in enumerate(rows or ROWS):
         if listed:
-            by_day[listed].append({"petitionTypeCode": t, "petitionNumber": f"{101 + i}/{t or 'MP'}/2026"})
+            by_day[listed].append({"petitionTypeCode": t, "petitionNumber": _pnum(i, t, base, pyear)})
     days = []
     for d in sorted(by_day):
         ps = by_day[d]
@@ -103,12 +110,13 @@ def make_ccmas_payload() -> dict:
                      "hearingDateBeanList": [{"petitionTypeCode": k, "petitionCount": v} for k, v in counts.items()],
                      "petitionNumberBeanList": ps, "petitionSubTotal": len(ps)})
     # extra messy records seen in real exports
-    days.append({"tentativeHearingDate": "2027-01-28",            # wrong date format
+    days.append({"tentativeHearingDate": f"{date(2027, 1, 28) + shift:%Y-%m-%d}",   # wrong date format
                  "hearingDateBeanList": [{"petitionTypeCode": "MP", "petitionCount": 1}],
-                 "petitionNumberBeanList": [{"petitionTypeCode": "MP", "petitionNumber": "190/MP/2026"}],
+                 "petitionNumberBeanList": [{"petitionTypeCode": "MP", "petitionNumber": f"{base + 89}/MP/{pyear}"}],
                  "petitionSubTotal": 1})
     days[1].pop("petitionSubTotal")                                  # missing subtotal (v1 fallback case)
-    dup = next(x for x in days if x["tentativeHearingDate"].startswith("Thu Jan 14"))
+    dup_day = _ccmas_date(date(2027, 1, 14) + shift)[:10]
+    dup = next(x for x in days if x["tentativeHearingDate"].startswith(dup_day))
     dup["petitionNumberBeanList"].append(dict(dup["petitionNumberBeanList"][0]))   # duplicate listing
     dup["petitionSubTotal"] = len(dup["petitionNumberBeanList"])
     return {"hearingMonthWiseBeanList": days}
@@ -116,3 +124,61 @@ def make_ccmas_payload() -> dict:
 
 def sample_month() -> Tuple[dict, List[Petition], List[date]]:
     return make_ccmas_payload(), make_petitions(), HOLIDAYS_2027
+
+
+# ---------------------------------------------------------------- any month, any range
+TEMPLATE_MONTH = date(2027, 1, 1)
+_DMY = re.compile(r"\b(\d{2})\.(\d{2})\.(\d{4})\b")
+
+
+def national_holidays(years) -> List[date]:
+    """Fixed national holidays (Republic Day, Independence Day, Gandhi Jayanti, Christmas) for each year."""
+    out = []
+    for y in years:
+        out += [date(y, 1, 26), date(y, 8, 15), date(y, 10, 2), date(y, 12, 25)]
+    return out
+
+
+def _shift_text(text: str, shift: timedelta) -> str:
+    def f(m):
+        try:
+            return f"{date(int(m[3]), int(m[2]), int(m[1])) + shift:%d.%m.%Y}"
+        except ValueError:
+            return m[0]
+    return _DMY.sub(f, text or "")
+
+
+def month_shift(year: int, month: int) -> timedelta:
+    """Whole weeks from January 2027 to the target month, so weekdays stay weekdays."""
+    days = (date(year, month, 1) - TEMPLATE_MONTH).days
+    return timedelta(weeks=round(days / 7))
+
+
+def month_base(year: int, month: int) -> int:
+    """Petition serial base for a month: different months get different petition numbers."""
+    return 101 + 20 * ((year * 12 + month - 1) % 48)
+
+
+def shifted_rows(year: int, month: int):
+    sh = month_shift(year, month)
+    return [(t, _shift_text(s, sh), _shift_text(n, sh), a, (l + sh) if l else l, (h + sh) if h else h)
+            for (t, s, n, a, l, h) in ROWS], sh
+
+
+def sample_range(year: int, month: int, months: int = 1):
+    """Synthetic data for `months` consecutive months starting at year/month.
+    Returns (payload, petitions, holidays, order_sheets, as_of). Nothing here is real CERC data."""
+    from .orders import make_order_sheets
+    days, petitions, sheets, years = [], [], [], set()
+    y, m = year, month
+    as_of = None
+    for _ in range(max(1, months)):
+        rows, sh = shifted_rows(y, m)
+        base = month_base(y, m)
+        days += make_ccmas_payload(rows, base, sh)["hearingMonthWiseBeanList"]
+        petitions += make_petitions(rows, base, sh)
+        sheets += make_order_sheets(rows, base, sh)
+        as_of = as_of or (AS_OF + sh)
+        years |= {y, (date(y, m, 1) + timedelta(days=40)).year}
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return {"hearingMonthWiseBeanList": days}, petitions, national_holidays(sorted(years)), sheets, as_of

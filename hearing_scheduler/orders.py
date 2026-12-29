@@ -33,10 +33,11 @@ EARLIER_DIRECTIONS = [
 ]
 
 
-def make_order_sheets() -> List[OrderSheet]:
+def make_order_sheets(rows=None, base: int = 101, shift: timedelta = timedelta(0)) -> List[OrderSheet]:
+    pyear = (date(2026, 3, 1) + shift).year
     sheets = []
-    for i, (t, subject, note, _adj, _listed, last) in enumerate(ROWS):
-        num = f"{101 + i}/{t or 'MP'}/2026"
+    for i, (t, subject, note, _adj, _listed, last) in enumerate(rows or ROWS):
+        num = f"{base + i}/{t or 'MP'}/{pyear}"
         earlier = last - timedelta(days=35 + 3 * i)
         short = subject[0].lower() + subject[1:]
         sheets.append(OrderSheet(
