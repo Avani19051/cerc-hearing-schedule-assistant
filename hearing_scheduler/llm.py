@@ -77,15 +77,32 @@ def note_llm_error(e: Exception) -> None:
 
 
 def make_client():
-    """Two retries with backoff (the SDK retries busy/overloaded 429/5xx replies) and a 30 s timeout:
-    a short hiccup is ridden out, a real outage still falls back quickly."""
+    """No SDK retries and a 20 s timeout. The SDK would retry a 429 'quota exceeded' and wait up to a
+    minute each time, which made the app look frozen. Busy-server errors get one quick retry instead
+    (see _with_retry); everything else falls back to the rule version at once."""
     from openai import OpenAI
-    return OpenAI(max_retries=2, timeout=30)
+    return OpenAI(max_retries=0, timeout=20)
+
+
+RETRY_ONCE = {"InternalServerError", "APITimeoutError", "ServiceUnavailableError"}   # 500/503/timeout: busy
+
+
+def _with_retry(fn, wait: float = 2.0):
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if type(e).__name__ not in RETRY_ONCE:     # quota, bad key, bad model: retrying can't help
+                raise
+            import time
+            time.sleep(wait)
+            return fn(*args, **kwargs)
+    return call
 
 
 def _parse_client(client):
     completions = client.chat.completions
-    return getattr(completions, "parse", None) or client.beta.chat.completions.parse
+    return _with_retry(getattr(completions, "parse", None) or client.beta.chat.completions.parse)
 
 
 # ---------------------------------------------------------------- note reading

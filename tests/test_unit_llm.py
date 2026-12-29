@@ -31,7 +31,7 @@ def parse_client(parsed, seen=None, beta=False):
 def test_make_client_builds_openai_with_fast_fail(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     c = make_client()
-    assert c.max_retries == 2 and c.timeout == 30          # rides out a busy server, still fails fast on an outage
+    assert c.max_retries == 0 and c.timeout == 20          # no minute-long SDK waits on a 429
 
 
 def test_make_client_without_key_raises(monkeypatch):
@@ -41,10 +41,10 @@ def test_make_client_without_key_raises(monkeypatch):
 
 
 def test_parse_client_prefers_stable_then_beta():
-    stable = parse_client(None)
-    assert _parse_client(stable) is stable.chat.completions.parse
-    beta = parse_client(None, beta=True)
-    assert _parse_client(beta) is beta.beta.chat.completions.parse
+    for beta in (False, True):                     # wrapped in the busy-retry, but calls the right endpoint
+        seen = {}
+        out = _parse_client(parse_client("P", seen, beta=beta))(model="m")
+        assert out.choices[0].message.parsed == "P" and seen == {"model": "m"}
 
 
 # ---------------------------------------------------------------- RegexExtractor
@@ -342,3 +342,31 @@ def test_error_reason_shows_provider_message_and_hides_keys():
     assert r.startswith("NotFoundError: model gemini-x not found")
     assert "AQ.Ab8" not in r and "sk-abc" not in r and r.count("[key hidden]") == 2
     assert error_reason(RuntimeError("AIzaSyD0123456789abcdef leaked")) == "RuntimeError: [key hidden] leaked"
+
+
+def test_with_retry_retries_busy_errors_once_but_not_quota():
+    from hearing_scheduler.llm import _with_retry
+    calls = []
+
+    class InternalServerError(Exception):
+        pass
+
+    class RateLimitError(Exception):
+        pass
+
+    def busy_then_ok():
+        calls.append(1)
+        if len(calls) == 1:
+            raise InternalServerError("503")
+        return "ok"
+
+    assert _with_retry(busy_then_ok, wait=0)() == "ok" and len(calls) == 2
+    calls.clear()
+
+    def quota():
+        calls.append(1)
+        raise RateLimitError("quota")
+
+    with pytest.raises(RateLimitError):
+        _with_retry(quota, wait=0)()
+    assert len(calls) == 1

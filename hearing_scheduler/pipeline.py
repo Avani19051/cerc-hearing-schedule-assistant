@@ -100,6 +100,9 @@ def run(payload: Optional[dict] = None, petitions: Optional[List[Petition]] = No
     if briefs:                                                               # 5 AI
         writer, fallback = get_brief_writer(prefer_llm), TemplateBriefWriter()
         res.used["briefs"] = writer.name
+        if llm_failed and writer.name != fallback.name:   # the AI already failed this run: don't wait on it again
+            writer = fallback
+            res.used["briefs"] = "template (LLM failed earlier this run)"
         left = None if ai_budget is None else max(0, ai_budget - ai_calls)
         for d in sorted({h.hearing_date for h in hearings}):
             if writer is not fallback and left is not None:
