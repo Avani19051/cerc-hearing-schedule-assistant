@@ -41,18 +41,24 @@ if not os.environ.get("CCMAS_URL"):
     st.info("Showing synthetic sample data (CCMAS_URL not set). Nothing here is real CERC data.")
 
 checks = [f for f in res.flags if f.severity == "check"]
+# once a run's flags are saved, the counts come from the review list, so they drop as staff close flags
+eng = db.get_engine()
+saved = db.open_flags(eng)
+open_checks = sum(1 for f in saved if f["severity"] == "check") if saved else len(checks)
+open_info = sum(1 for f in saved if f["severity"] == "info") if saved else len(res.flags) - len(checks)
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Matters listed", len({(h.hearing_date, h.petition_number) for h in res.hearings}))
+m1.metric("Matters listed", len({(h.hearing_date, h.petition_number) for h in res.hearings}),
+          help="Each petition counted once per day")
 m2.metric("Days with hearings", len({h.hearing_date for h in res.hearings}))
-m3.metric("Need a person", len(checks))
-m4.metric("For information", len(res.flags) - len(checks))
+m3.metric("Need a person", open_checks, help="Open flags; closes as staff mark them done")
+m4.metric("For information", open_info)
 st.caption("Engines: " + ", ".join(f"{k} = {v}" for k, v in res.used.items()))
 if any("LLM failed" in v for v in res.used.values()):
     st.warning("The AI service did not answer (for example: no API credits, wrong key or no internet), so the "
                "rule-based versions were used for those steps. Everything still works; turn AI off to hide this.")
 
 tab_cal, tab_flags, tab_brief, tab_ask, tab_rag, tab_eval = st.tabs(
-    ["Calendar", f"For staff to check ({len(checks)})", "Day brief", "Ask the schedule", "Ask the order sheets",
+    ["Calendar", f"For staff to check ({open_checks})", "Day brief", "Ask the schedule", "Ask the order sheets",
      "Evals"])
 
 with tab_cal:
@@ -76,7 +82,6 @@ with tab_cal:
 
 with tab_flags:
     st.write("Each item says what was found and **what a person should do**. Mark it once it is checked.")
-    eng = db.get_engine()
     if st.button("Save this run's flags to the review list"):
         db.save_month(eng, res.petitions.values(), res.hearings)
         db.save_flags(eng, res.flags)
